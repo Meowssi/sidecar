@@ -638,7 +638,7 @@ def test_codex_promo_restriction_is_not_an_invalid_key(tmp_path):
     assert w.job_info("b")["meta"]["result"] == "pass"
     meta = w.job_info("a")["meta"]
     assert meta["result"] == "fail" and meta["reason"] == core.codex.CREDIT_GUIDANCE
-    assert "organization owner" in meta["reason"]
+    assert "provider: openai" in meta["reason"]
     assert w.spent == pytest.approx(sonnet_steps(3))
     old = ("---\nprovider: codex\nresult: fail\nreason: Failed\n---\n"
            "## Report\nError code codex_byok_restricted_by_api_credit_promo")

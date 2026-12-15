@@ -1672,12 +1672,20 @@ main {
   font-weight: 650;
 }
 
-#keyProvider {
-  width: auto;
-  height: var(--s6);
-  padding: 0 var(--s2);
-  font-size: var(--small);
+#setupRunner, #setupBudget {
+  background: var(--field);
+  color: var(--accent);
 }
+#budgetSummary {
+  height: auto;
+  padding: 0;
+  margin-top: var(--s2);
+  color: var(--accent);
+}
+#limits { gap: var(--s2); }
+#limits .heading { margin-top: var(--s2); }
+#limits .muted { font-size: var(--small); }
+#limits .chk { margin-top: var(--s2); }
 
 .hint {
   margin-left: auto;
@@ -4363,10 +4371,11 @@ dialog .actions {
 
   <div class="spend">
     <strong id="spent">$0.00</strong>
-    <span id="capword">no cap</span>
+    <span id="capword">project spend</span>
     <svg class="bar" aria-hidden="true">
       <rect id="barfill" x="0" y="0" width="0%" height="100%"/>
     </svg>
+    <button id="budgetSummary" aria-haspopup="dialog">Spend limits</button>
   </div>
 
   <div class="project-choice">
@@ -4406,32 +4415,14 @@ dialog .actions {
 
 <main>
   <section class="card setup" id="setup" aria-label="First run" hidden>
-    <form id="keyForm" autocomplete="off">
-      <div class="step-title">
-        <span class="step">1</span>
-        <label for="keyIn">API key</label>
-        <select id="keyProvider" aria-label="API key provider">
-          <option value="claude">Anthropic</option>
-          <option value="codex">OpenAI</option>
-        </select>
-        <span class="hint" id="keyword"></span>
-      </div>
-      <div class="pair">
-        <input id="keyIn" type="password" autocomplete="off" placeholder="sk-ant-...">
-        <button id="btnKey">Save</button>
-      </div>
-    </form>
-
-    <form id="capForm">
-      <label for="capIn">
-        <span class="step">2</span>
-        Spend cap ($)
-      </label>
-      <div class="pair">
-        <input id="capIn" type="number" min="1" step="1" placeholder="20">
-        <button id="btnCap">Set</button>
-      </div>
-    </form>
+    <div class="go">
+      <div class="step-title"><span class="step">1</span>Runner and key</div>
+      <button id="setupRunner" aria-haspopup="dialog">Choose runner</button>
+    </div>
+    <div class="go">
+      <div class="step-title"><span class="step">2</span>Project budget</div>
+      <button id="setupBudget" aria-haspopup="dialog">Set spend limits</button>
+    </div>
 
     <div class="go">
       <div class="step-title">
@@ -4523,6 +4514,117 @@ dialog .actions {
   <div class="sheet-body">
     <div class="set">
       <div class="heading">
+        <h4><label for="defaultProvider">Default runner</label></h4>
+      </div>
+      <p class="message bad" id="settingsError" role="status" hidden></p>
+      <select id="defaultProvider">
+        <option value="claude">Claude Code</option>
+        <option value="openai">OpenAI API (Responses)</option>
+        <option value="codex">Codex CLI</option>
+      </select>
+      <p class="muted">For jobs without a provider or model. OpenAI API reads listed files and edits declared outputs. Codex runs the CLI.</p>
+    </div>
+
+    <div class="set" id="limits">
+      <h4>Spend limits</h4>
+      <p class="muted">Every job counts toward the project total. Optional key limits sit within that total.</p>
+      <div class="heading"><label for="capIn2">Project total ($)</label></div>
+      <form id="capForm2" class="pair">
+        <input id="capIn2" type="number" min="1" max="1000000" step="0.01" required placeholder="Required to start">
+        <button id="btnCap2">Save total</button>
+      </form>
+      <p class="muted" id="projectSpend"></p>
+      <div class="heading">
+        <label for="claudeCap">Anthropic cap ($)</label>
+        <button id="claudeRemoveCap" class="small-btn" hidden>Remove cap</button>
+      </div>
+      <form id="claudeCapForm" class="pair">
+        <input id="claudeCap" type="number" min="0.01" max="1000000" step="0.01" required placeholder="Project cap only">
+        <button>Set cap</button>
+      </form>
+      <p class="muted" id="claudeSpend"></p>
+      <div class="heading">
+        <label for="codexCap">OpenAI cap ($)</label>
+        <button id="codexRemoveCap" class="small-btn" hidden>Remove cap</button>
+      </div>
+      <form id="codexCapForm" class="pair">
+        <input id="codexCap" type="number" min="0.01" max="1000000" step="0.01" required placeholder="Project cap only">
+        <button>Set cap</button>
+      </form>
+      <p class="muted" id="codexSpend"></p>
+      <p class="muted">OpenAI API and Codex CLI share one key and limit. In-flight turns can exceed limits. Interrupted requests may lack usage.</p>
+      <label class="chk"><input type="checkbox" id="capRestart">Reset all counts on next Save total</label>
+    </div>
+
+    <div class="set">
+      <div class="heading">
+        <h4>Claude Code &middot; Anthropic key</h4>
+        <button id="btnForget" class="small-btn danger">Forget key</button>
+      </div>
+      <form id="keyForm2" class="pair" autocomplete="off">
+        <input id="keyIn2" type="password" autocomplete="off" placeholder="New key" aria-label="Anthropic API key">
+        <button id="btnKey2">Replace</button>
+      </form>
+      <p class="muted" id="keyState"></p>
+    </div>
+
+    <div class="set">
+      <div class="heading">
+        <h4>OpenAI key</h4>
+        <button id="btnForgetCodex" class="small-btn danger">Forget key</button>
+      </div>
+      <p class="muted">Used by OpenAI API and Codex CLI.</p>
+      <form id="codexForm" class="pair" autocomplete="off">
+        <input id="codexIn" type="password" autocomplete="off" placeholder="sk-..." aria-label="OpenAI API key">
+        <button id="btnCodex">Save</button>
+      </form>
+      <p class="muted" id="codexState"></p>
+    </div>
+
+    <div class="set">
+      <h4><label for="parIn">Jobs at once</label></h4>
+      <form id="parForm" class="pair">
+        <input id="parIn" type="number" min="1" max="10" step="1" aria-label="Jobs at once, 1 to 10">
+        <button id="btnPar">Set</button>
+      </form>
+    </div>
+
+    <div class="set">
+      <h4>Your coding session</h4>
+      <div class="go">
+        <button class="primary" id="btnSetup2">
+          <svg aria-hidden="true"><use href="#clipboard"/></svg>
+          Get set up
+        </button>
+        <span class="note" id="setupNote2" role="status" aria-live="polite"></span>
+      </div>
+    </div>
+
+    <div class="set">
+      <h4>Project</h4>
+      <p class="muted" id="projword"></p>
+      <dl id="worktreePaths" hidden></dl>
+    </div>
+
+    <div class="set">
+      <h4>Usage</h4>
+      <dl id="usageFacts"></dl>
+      <div id="usageJobs" class="lines"></div>
+    </div>
+
+    <div class="set">
+      <div class="heading">
+        <h4>Hand-over</h4>
+        <button id="btnCopyHandover" class="small-btn">
+          <svg aria-hidden="true"><use href="#clipboard"/></svg>
+          Copy
+        </button>
+      </div>
+      <pre id="handoverText"></pre>
+    </div>
+
+    <div class="set">
+      <div class="heading">
         <h4 id="themeLabel">Theme</h4>
         <span id="themeName">Apple</span>
       </div>
@@ -4598,116 +4700,6 @@ dialog .actions {
           </span>
         </button>
       </div>
-    </div>
-
-    <div class="set">
-      <div class="heading">
-        <h4><label for="defaultProvider">Default runner</label></h4>
-      </div>
-      <p class="message bad" id="settingsError" role="status" hidden></p>
-      <select id="defaultProvider">
-        <option value="claude">Claude Code</option>
-        <option value="codex">Codex</option>
-      </select>
-      <p class="muted">Applies to queued jobs without a provider or model. Set provider in each job to run both together.</p>
-    </div>
-
-    <div class="set">
-      <div class="heading">
-        <h4>Claude Code &middot; Anthropic key</h4>
-        <button id="btnForget" class="small-btn danger">Forget key</button>
-      </div>
-      <form id="keyForm2" class="pair" autocomplete="off">
-        <input id="keyIn2" type="password" autocomplete="off" placeholder="New key" aria-label="Anthropic API key">
-        <button id="btnKey2">Replace</button>
-      </form>
-      <p class="muted" id="keyState"></p>
-      <div class="heading">
-        <label for="claudeCap">Anthropic cap ($)</label>
-        <button id="claudeRemoveCap" class="small-btn" hidden>Remove cap</button>
-      </div>
-      <form id="claudeCapForm" class="pair">
-        <input id="claudeCap" type="number" min="0.01" max="1000000" step="0.01" required placeholder="Project cap only">
-        <button>Set cap</button>
-      </form>
-      <p class="muted" id="claudeSpend"></p>
-    </div>
-
-    <div class="set">
-      <div class="heading">
-        <h4>Codex &middot; OpenAI key</h4>
-        <button id="btnForgetCodex" class="small-btn danger">Forget key</button>
-      </div>
-      <form id="codexForm" class="pair" autocomplete="off">
-        <input id="codexIn" type="password" autocomplete="off" placeholder="sk-..." aria-label="OpenAI API key">
-        <button id="btnCodex">Save</button>
-      </form>
-      <p class="muted" id="codexState"></p>
-      <div class="heading">
-        <label for="codexCap">OpenAI cap ($)</label>
-        <button id="codexRemoveCap" class="small-btn" hidden>Remove cap</button>
-      </div>
-      <form id="codexCapForm" class="pair">
-        <input id="codexCap" type="number" min="0.01" max="1000000" step="0.01" required placeholder="Project cap only">
-        <button>Set cap</button>
-      </form>
-      <p class="muted" id="codexSpend"></p>
-      <p class="muted">Codex reports cost after each turn. It can exceed the cap, and stopped turns may go uncounted.</p>
-    </div>
-
-    <div class="set">
-      <h4>Project spend cap ($)</h4>
-      <p class="muted">Both keys share this total. Each optional key cap also applies within this project.</p>
-      <form id="capForm2" class="pair">
-        <input id="capIn2" type="number" min="1" step="1" aria-label="New spend cap in dollars">
-        <button id="btnCap2">Change</button>
-      </form>
-      <label class="chk">
-        <input type="checkbox" id="capRestart">
-        Reset project and both key counts
-      </label>
-    </div>
-
-    <div class="set">
-      <h4><label for="parIn">Jobs at once</label></h4>
-      <form id="parForm" class="pair">
-        <input id="parIn" type="number" min="1" max="10" step="1" aria-label="Jobs at once, 1 to 10">
-        <button id="btnPar">Set</button>
-      </form>
-    </div>
-
-    <div class="set">
-      <h4>Your coding session</h4>
-      <div class="go">
-        <button class="primary" id="btnSetup2">
-          <svg aria-hidden="true"><use href="#clipboard"/></svg>
-          Get set up
-        </button>
-        <span class="note" id="setupNote2" role="status" aria-live="polite"></span>
-      </div>
-    </div>
-
-    <div class="set">
-      <h4>Project</h4>
-      <p class="muted" id="projword"></p>
-      <dl id="worktreePaths" hidden></dl>
-    </div>
-
-    <div class="set">
-      <h4>Usage</h4>
-      <dl id="usageFacts"></dl>
-      <div id="usageJobs" class="lines"></div>
-    </div>
-
-    <div class="set">
-      <div class="heading">
-        <h4>Hand-over</h4>
-        <button id="btnCopyHandover" class="small-btn">
-          <svg aria-hidden="true"><use href="#clipboard"/></svg>
-          Copy
-        </button>
-      </div>
-      <pre id="handoverText"></pre>
     </div>
 
     <p class="message" id="sheetMessage" role="status" aria-live="polite"></p>
@@ -4967,7 +4959,7 @@ const STATE_WORD = {
 let lastAlert = "";
 
 function runner(provider) {
-  return provider === "codex" ? "Codex" : "Claude Code";
+  return provider === "openai" ? "OpenAI API" : provider === "codex" ? "Codex CLI" : "Claude Code";
 }
 
 const keyForms = [
@@ -4976,12 +4968,8 @@ const keyForms = [
 ];
 
 function renderKeys(s) {
-  const select = $("keyProvider");
-  if (!select.dataset.chosen) select.value = s.default_provider;
-  const saved = s.providers[select.value].saved;
-  $("keyword").textContent = saved ? "Saved" : "";
-  $("keyIn").placeholder = saved ? KEY_DOTS : select.value === "codex" ? "sk-..." : "sk-ant-...";
-  $("btnKey").textContent = saved ? "Replace" : "Save";
+  const key = s.providers[s.default_provider === "claude" ? "claude" : "codex"];
+  $("setupRunner").textContent = runner(s.default_provider) + (key.saved ? " / Key saved" : " / Add key");
   if (document.activeElement !== $("defaultProvider")) $("defaultProvider").value = s.default_provider;
   for (const [provider, , input, button, forget, state] of keyForms) {
     const info = s.providers[provider];
@@ -4992,10 +4980,12 @@ function renderKeys(s) {
       info.saved ? "Saved in your system keyring" : "No key saved";
     fillCap(provider + "Cap", info.cap);
     $(provider + "RemoveCap").hidden = info.cap == null;
-    const balance = info.cap == null ? "" : info.remaining <= 0 ? "Key cap reached" :
-      info.limited ? "Less than $0.01 left" : money(info.remaining) + " left on this key";
-    $(provider + "Spend").textContent = money(info.used) + " spent in this project" +
-      (balance ? " \u00b7 " + balance : "");
+    const available = s.cap == null ? 0 : Math.max(0, Math.min(s.headroom - s.reserved,
+      info.cap == null ? Infinity : info.remaining - info.reserved));
+    const left = info.limited ? "Key cap reached" : s.cap == null ? "Set project total" :
+      money(available) + " available" + (info.cap == null ? " from project" : "");
+    $(provider + "Spend").textContent = money(info.used) + " spent \u00b7 " + left +
+      (info.reserved ? " \u00b7 " + money(info.reserved) + " reserved" : "");
   }
 }
 
@@ -5008,7 +4998,7 @@ function fillCap(id, cap) {
   inp.value = cap == null ? "" : String(cap);
 }
 
-for (const id of ["capIn", "capIn2", "claudeCap", "codexCap"]) {
+for (const id of ["capIn2", "claudeCap", "codexCap"]) {
   $(id).addEventListener("input", () => { $(id).dataset.dirty = "1"; });
 }
 
@@ -5022,7 +5012,12 @@ function render() {
 
   const live = (s.spent || 0) + (s.live || 0);
   $("spent").textContent = money(live);
-  $("capword").textContent = s.cap == null ? "no cap" : "of " + money(s.cap);
+  const left = Math.max(0, s.headroom - s.reserved);
+  $("capword").textContent = s.cap == null ? "project spend" : "of " + money(s.cap) + " project total";
+  $("budgetSummary").textContent = s.cap == null ? "Set spend limits" : money(left) + " left \u00b7 Limits";
+  $("setupBudget").textContent = s.cap == null ? "Set spend limits" : "Manage limits";
+  $("projectSpend").textContent = s.cap == null ? "Set a total before starting." :
+    money(live) + " spent \u00b7 " + money(left) + " left" + (s.reserved ? " \u00b7 " + money(s.reserved) + " reserved" : "");
 
   const pct = s.cap ? Math.max(0, Math.min(100, 100 * live / s.cap)) : 0;
   const fill = $("barfill");
@@ -5038,7 +5033,6 @@ function render() {
   // First run stays until the key and cap are set and the setup message was copied once.
   $("setup").hidden = s.key_saved && s.cap != null && wasCopied() && !$("setupNote").textContent;
   renderKeys(s);
-  fillCap("capIn", s.cap);
   fillCap("capIn2", s.cap);
 
   // Paused: running jobs finish, no new ones start. The button flips to Resume (the start action).
@@ -5078,7 +5072,7 @@ function render() {
       id: q.id,
       title: q.title,
       provider: q.provider,
-      state: q.blocked ? "Needs key" : q.key_limited ? "Key cap" : q.worktree_block ? "Needs worktree" : "Queued",
+      state: q.blocked ? "Needs key" : q.key_limited ? "Key cap" : q.budget_wait ? "Waiting" : q.worktree_block ? "Needs worktree" : "Queued",
       cost: ""
     });
   }
@@ -5218,7 +5212,7 @@ function renderRunning() {
     ["Model", w.model + " \u00b7 " + w.effort],
     ["Elapsed", elapsed(w.seconds)],
     ["Tokens", tokenWord(w.tokens)],
-    ["Cost so far", w.provider === "codex" && !w.tokens.in ? "Pending turn completion" : money(w.cost) + (w.cost_source === "worst_case" ? " (worst case)" : "")]
+    ["Cost so far", w.provider !== "claude" && !w.tokens.in ? "Pending turn completion" : money(w.cost) + (w.cost_source === "worst_case" ? " (worst case)" : "")]
   ]);
 
   const b = $("dBody");
@@ -5258,7 +5252,7 @@ async function loadDetail() {
       ["Lane", q.lane]
     ]);
     const limit = q.key_limited ? "Less than $0.01 remains on this key. Raise or remove its cap in Settings." : "";
-    const reason = q.blocked || limit || q.worktree_block;
+    const reason = q.blocked || limit || q.budget_wait || q.worktree_block;
     if (reason) b.appendChild(el("p", reason, "muted"));
     return;
   }
@@ -5283,7 +5277,7 @@ async function loadDetail() {
     if (j && !j.ok && (r.meta.reason || j.reason)) {
       b.appendChild(el("p", r.meta.reason || j.reason, "message bad"));
     }
-    if (r.meta.provider === "codex" && (r.meta.cost_usd || "").includes("usage")) {
+    if (r.meta.provider !== "claude" && (r.meta.cost_usd || "").includes("usage")) {
       b.appendChild(el("p", r.meta.cost_usd, "muted"));
     }
     for (const [k, v] of Object.entries(r.sections || {})) {
@@ -5633,11 +5627,14 @@ $("btnStopJob").addEventListener("click", async () => {
   }
 });
 
-$("keyProvider").addEventListener("change", () => {
-  $("keyProvider").dataset.chosen = "1";
-  $("keyIn").value = "";
-  if (S) renderKeys(S);
-});
+for (const id of ["setupRunner", "setupBudget", "budgetSummary"]) {
+  $(id).addEventListener("click", () => {
+    openSettings();
+    const target = $(id === "setupRunner" ? "defaultProvider" : "capIn2");
+    target.scrollIntoView({ block: "center" });
+    target.focus();
+  });
+}
 
 $("defaultProvider").addEventListener("change", async () => {
   const select = $("defaultProvider");
@@ -5649,8 +5646,6 @@ async function saveKey(provider, input) {
   $(input).value = "";
   await act("setup/key", { provider, key });
 }
-
-onSubmit("keyForm", () => saveKey($("keyProvider").value, "keyIn"));
 
 for (const [provider, form, input, , forget] of keyForms) {
   onSubmit(form, () => saveKey(provider, input));
@@ -5665,17 +5660,11 @@ for (const [provider, form, input, , forget] of keyForms) {
   onSubmit(provider + "CapForm", () => setKeyCap(cap.valueAsNumber));
   $(provider + "RemoveCap").addEventListener("click", () => setKeyCap(null));
   $(forget).addEventListener("click", async () => {
-    if (await confirmBox("Forget the " + runner(provider) + " key?", "Jobs for this runner will wait for a new key.", "Forget key")) {
+    if (await confirmBox("Forget the " + (provider === "codex" ? "OpenAI" : "Anthropic") + " key?", "All runners using this key will wait for a replacement.", "Forget key")) {
       act("forget", { provider });
     }
   });
 }
-
-onSubmit("capForm", async () => {
-  await act("cap", { cap: $("capIn").value });
-  delete $("capIn").dataset.dirty;
-  $("capIn").blur();
-});
 
 onSubmit("parForm", () => act("parallel", {
   parallel: Number($("parIn").value)

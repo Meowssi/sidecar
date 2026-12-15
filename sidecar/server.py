@@ -253,18 +253,18 @@ class App:
                 key = body["key"].strip()
                 if not key or len(key) > 500 or any(c.isspace() for c in key):
                     raise ValueError("paste the whole key, with no spaces")
-                if (provider == "codex" and key.startswith("sk-ant-")) or (
+                if (W.key_slot(provider) == "codex" and key.startswith("sk-ant-")) or (
                         provider == "claude" and key.startswith("sk-") and not key.startswith("sk-ant-")):
                     raise ValueError("This looks like a key for the other provider. Check the selected provider.")
                 first = not w.has_key()
                 vault.set(key)
                 w.set_key(key, provider)
-                if first and w.state["provider"] is None and provider != w.default_provider:
+                if first and w.state["provider"] is None and W.key_slot(provider) != W.key_slot(w.default_provider):
                     w.set_provider(provider)
                 w.log(f"{provider.capitalize()} API key saved.")
                 return {"ok": True, "message": f"{provider.capitalize()} key saved."}
             if name == "forget":
-                if any(r.job.provider == provider for r in w.running.values()):
+                if any(W.key_slot(r.job.provider) == W.key_slot(provider) for r in w.running.values()):
                     raise ValueError(f"stop the running {provider} jobs first")
                 vault.delete()
                 w.set_key(None, provider)

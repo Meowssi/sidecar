@@ -2,7 +2,7 @@
 <h1 align="center">Sidecar</h1>
 
 <p align="center">
-  Run Claude Code and Codex jobs together from a local page with project and per-key spend caps.
+  Delegate work to Claude Code, Codex CLI or the OpenAI Responses API from one local page.
 </p>
 
 <p align="center">
@@ -18,18 +18,19 @@
 
 ## Why
 
-- Give Claude Code and Codex separate jobs in the same project. Use either one or both.
+- Assign independent jobs to different runners in the same project.
 - See progress, reports and token costs together. Continue a conversation or retry from scratch.
 - Set a project spend cap and optional limits for each key. Codex reports at the end of a turn, so a turn can exceed either limit.
 
 ## Quick start
 
-Install Python 3.11 or newer and the CLI for each runner you want to use.
-Put the CLI on PATH and get the corresponding API key.
+Install Python 3.11 or newer and get the API key for your chosen runner.
+For CLI jobs, put the corresponding program on PATH.
 
 | Runner | Command | Billing |
 | --- | --- | --- |
 | Claude Code | `claude` | Anthropic API key |
+| [OpenAI API](https://developers.openai.com/api/reference/resources/responses/methods/create) | Built into Sidecar | OpenAI API key |
 | [Codex CLI](https://developers.openai.com/codex/noninteractive/) | `codex` | OpenAI API key |
 
 Sidecar is independent of Anthropic and OpenAI. Jobs use API billing. A ChatGPT or Claude
@@ -47,12 +48,11 @@ the full path to your coding session's folder, then click **Use project**.
 The launcher and the project can be on different drives. Check the folder
 beside **Start** before copying setup or running jobs.
 
-1. Select Anthropic or OpenAI and paste the corresponding key. Settings lets
-   you add the other key. Each has a separate system keyring entry shared
-   across projects on this account.
-2. Set a project spend cap in dollars. In Settings, you can also set separate
-   Anthropic and OpenAI caps and choose the default runner for this project.
-   A runner change applies to waiting jobs without a provider or model.
+1. Open **Settings**, choose the default runner and save the corresponding
+   key. OpenAI API and Codex CLI use the same OpenAI key. Keys are saved in
+   the system keyring and shared across projects on this account.
+2. Under **Spend limits**, save a project total in dollars and optional limits
+   for each key. The dashboard shows the remaining project balance.
 3. Click **Get set up** and check that the copied project path matches your
    active coding session. Paste the message there. The session can decide
    what to delegate, which jobs to run in parallel and when to use defaults.
@@ -75,17 +75,45 @@ Pasting setup into a chat cannot switch the dashboard's project.
 
 ### Spend caps
 
-Both runners share the project cap. For example, with a $20 project cap and
-a $5 OpenAI cap, after Codex spends $5 only Claude can use the remaining $15.
+All runners share the project cap. With a $20 project total and $5 OpenAI
+limit, spending $2 on Codex leaves $3 for Codex and direct API jobs combined.
+The remaining project budget is $18. Usage is valued at list prices, regardless
+of credits. Sidecar does not query an account balance.
 Jobs need at least $1 left in the project and $0.01 left under any key cap to
-start. When a key hits its cap, Sidecar stops that runner's active jobs and
+start. When a key hits its cap, Sidecar stops jobs using that key and
 holds its queued jobs. Raise or remove the cap in **Settings** to resume
 scheduling. Jobs keep their assigned runner.
 
 Each project tracks its own usage for the Anthropic and OpenAI key slots.
 Replacing a key or changing a cap keeps the count. To start fresh, check
-**Reset project and both key counts** when saving the project cap. This
+**Reset all counts on next Save total** when saving the project cap. This
 keeps the individual limits and the usage history.
+
+Direct requests reserve room for input and maximum output before sending.
+The balance reflects these holds until usage arrives. Codex reports only
+at turn end, so it takes an exclusive turn on the OpenAI key. Claude can
+run alongside OpenAI. Capped Claude jobs take turns on the Anthropic key.
+Concurrent CLI costs can exceed the shared cap before usage arrives.
+
+### Direct OpenAI API
+
+Choose **OpenAI API (Responses)** in Settings or request it explicitly.
+An example read-only job for a project with a README follows.
+
+```md
+---
+title: Review setup instructions
+provider: openai
+inputs: README.md
+---
+Identify any missing prerequisites. Cite the relevant lines in your report.
+```
+
+List exact comma-separated project paths in `inputs` for context. Declare
+`outputs: docs/review.md` to request an edit or a new file in an existing
+directory. Existing outputs are included automatically. Omit outputs for
+a read-only review. [File scope and checks](docs/providers.md#direct-api-jobs)
+describe which tasks fit this runner.
 
 ### Run both at once
 
@@ -99,12 +127,15 @@ Assign different files, serialize overlapping jobs in a one-slot lane, or
 | Provider | Models | Effort |
 | --- | --- | --- |
 | `claude` | `sonnet` (default), `opus`, `haiku`, `fable` | low, medium, high, xhigh, max |
+| `openai` | `gpt-5.4-mini` (default), `gpt-5.4` | low, medium, high, xhigh |
 | `codex` | `gpt-5.4-mini` (default), `gpt-5.3-codex` | low, medium, high, xhigh |
 
-Both default to medium effort. An explicit model selects its runner when
-`provider` is omitted. Older jobs using `claude-sonnet-5-5` route to Claude's
+All default to medium effort. Jobs without a provider or model follow
+Settings at dispatch. Model-only `gpt-5.4-mini` jobs retain their Codex
+routing. Use `provider: openai` to select the direct route explicitly.
+Older jobs using `claude-sonnet-5-5` route to Claude's
 `sonnet` alias. This does not pin a model version. Select a
-finished job and send a follow-up with **Continue** to reuse its session.
+finished CLI job and send a follow-up with **Continue** to reuse its session.
 **Retry** starts the original brief again on the same runner. To change
 providers, copy a hand-over into a new job.
 
@@ -127,10 +158,11 @@ Sidecar treats an opening `Not done:` as incomplete work. A later heading
 about excluded checks does not determine the result. Refused edits and
 unchanged required files still fail the job even if the runner reports success.
 
-If OpenAI reports `codex_byok_restricted_by_api_credit_promo`, have the
-organization owner check [API billing](https://platform.openai.com/settings/organization/billing/overview)
-before retrying. The [ChatGPT API credit benefit](https://help.openai.com/en/articles/20001626-api-credits-benefit-for-eligible-chatgpt-subscriptions)
-excludes Codex use through API keys.
+If OpenAI reports `codex_byok_restricted_by_api_credit_promo`, the
+[ChatGPT API credit benefit](https://help.openai.com/en/articles/20001626-api-credits-benefit-for-eligible-chatgpt-subscriptions)
+excludes Codex use through API keys. For eligible requests, submit a separate
+direct API job with explicit file scope. Retry preserves the original route.
+Sidecar never changes your billing settings or automatically switches runners.
 
 ### Separate Git worktrees
 
