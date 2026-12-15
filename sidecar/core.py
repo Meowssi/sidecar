@@ -41,6 +41,7 @@ HERE = Path(__file__).resolve().parent
 APP_NAME = "Sidecar"
 APP_SLUG = "sidecar"
 STATE_DIR_NAME = f".{APP_SLUG}"
+STATE_SUBDIRS = ("queue", "running", "done", "failed", "tmp", "logs", "history", "held", "briefs")
 CONFIG_NAME = f"{APP_SLUG}.toml"  # optional project rules file
 DEFAULT_PORT = 7840
 
@@ -351,10 +352,11 @@ def setup_prompt(repo: Path, root: Path, url: str) -> str:
     session. Absolute paths, so it works whatever folder that session started in."""
     root = Path(root)
     return (
-        f"Sidecar is running for {Path(repo)} at {url}. If this is the wrong project, skip delegation and tell me.\n\n"
+        f"Sidecar project: {Path(repo)}\nDashboard: {url}\n"
+        "Check the workspace first. If this is the wrong project, tell me and queue nothing.\n\n"
         "As you work, decide what to delegate to Sidecar without waiting for me to ask. "
         "Choose the provider, model and effort per job or use the defaults. "
-        "Run independent jobs in parallel when useful. Keep working while they run.\n\n"
+        "Run independent jobs in parallel when useful. Keep working.\n\n"
         f"Follow {root / 'README-for-claude.md'} and write one file per job in {root / 'queue'}. "
         "Jobs run only after I click Start and share my spend cap. "
         f"Review results in {root / 'done'} and {root / 'failed'}. Don't touch anything else in .sidecar."
@@ -577,7 +579,10 @@ def redact(text: str, key: str | None) -> str:
 
 
 def child_env(key: str, provider: str = "claude", codex_home: Path | None = None) -> dict:
+    # The launcher may be in a different repository even without configured worktrees.
     drop = {*COMPETING_ENV, "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+            "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX",
+            "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
             "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_HOME", "CODEX_THREAD_ID"}
     env = {k: v for k, v in os.environ.items() if k.upper() not in drop}
     env["SIDECAR_JOB"] = "1"
@@ -1316,7 +1321,7 @@ class Sidecar:
         if self.cfg is None:
             self.cfg = load_config(self.repo)
         self.dirs = {"root": self.root}
-        for name in ("queue", "running", "done", "failed", "tmp", "logs", "history", "held", "briefs"):
+        for name in STATE_SUBDIRS:
             self.dirs[name] = self.root / name
             self.dirs[name].mkdir(parents=True, exist_ok=True)
         self.ledger = self.root / "ledger.csv"
@@ -1590,6 +1595,16 @@ class Sidecar:
         return ""
 
     # ---- queue
+    def queue_error(self) -> str:
+        """A link or junction may replace a project's queue while the dashboard is open."""
+        queue = self.dirs["queue"]
+        try:
+            if queue.is_dir() and queue.resolve(strict=True) == queue.absolute():
+                return ""
+        except (OSError, RuntimeError):
+            pass
+        return "Queue unavailable. Restore this project's queue folder without links."
+
     def queued_files(self) -> list[Path]:
         def mtime(p: Path) -> float:
             try:
@@ -1597,7 +1612,10 @@ class Sidecar:
             except OSError:
                 return 0.0
 
-        return sorted(self.dirs["queue"].glob("*.md"), key=lambda p: (mtime(p), p.name))
+        if self.queue_error():
+            return []
+        jobs = (p for p in self.dirs["queue"].glob("*.md") if not p.is_symlink())
+        return sorted(jobs, key=lambda p: (mtime(p), p.name))
 
     def lane_count(self, lane: str) -> int:
         return sum(1 for r in self.running.values() if r.job.lane == lane)
@@ -1857,10 +1875,6 @@ class Sidecar:
                 cmd = build_command(executable, job, run.room, self.permission_mode,
                                     settings_path=self.job_settings, cfg=self.cfg)
             env = child_env(run.key, job.provider, home)
-            if self.cfg.worktrees:
-                # A parent Git process may have exported a different working tree or index.
-                for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"):
-                    env.pop(name, None)
             raw["in"].write_bytes((job.body + job_rules(self.cfg, job.provider)).encode("utf-8"))
             extra = {} if os.name == "nt" else {"start_new_session": True}
             with raw["in"].open("rb") as fin, raw["out"].open("wb") as fout, raw["err"].open("wb") as ferr:
@@ -2150,6 +2164,8 @@ class Sidecar:
         return {"meta": meta, "sections": sections, "path": p, "agents": agents, "tokens": st.tokens()}
 
     def _queue_text(self, job_id: str, meta: dict, body: str, resume: str = "") -> Path:
+        if error := self.queue_error():
+            raise ValueError(error)
         dest = self.dirs["queue"] / f"{job_id}.md"
         if dest.exists() or job_id in self.running:
             raise ValueError("that job is already queued or running")
@@ -2605,7 +2621,7 @@ def main(argv: list[str] | None = None) -> int:
         description="Run queued job files as Claude Code or Codex sessions on your own API keys, under one spend cap. "
         "Opens a page on 127.0.0.1.",
     )
-    ap.add_argument("--project", type=_project_arg, default=None, help="project folder the jobs work in (default: the current folder)")
+    ap.add_argument("--project", type=_project_arg, default=None, help="select this project now (default: choose on the page)")
     ap.add_argument("--forget-key", nargs="?", const="claude", choices=PROVIDERS, help="delete one saved API key (default Claude) and exit")
     ap.add_argument("--codex-cmd", help="command used in place of codex")
     ap.add_argument("--dry-run", action="store_true", help="run 3 sample jobs on a fake program in a temp folder, print the result, exit")
@@ -2630,22 +2646,14 @@ def main(argv: list[str] | None = None) -> int:
     if not (1024 <= args.port <= 65535):
         print("--port must be between 1024 and 65535")
         return 2
-    project = args.project or Path.cwd().resolve()
-    try:
-        cfg = load_config(project)
-    except ConfigError as e:
-        print(f"{CONFIG_NAME}: {e}")
-        return 2
     from . import server
 
     return server.serve(
-        project=project,
-        root=project / STATE_DIR_NAME,
+        project=args.project,
         port=args.port,
         vault=vault,
         codex_cmd=_split_cmd(args.codex_cmd) if args.codex_cmd else None,
         claude_cmd=claude_cmd or default_cli("claude"),
-        cfg=cfg,
         permission_mode=args.permission_mode,
         open_browser=not args.no_browser,
     )

@@ -17,6 +17,8 @@ import hmac
 import json
 import os
 import secrets
+import subprocess
+import sys
 import threading
 import time
 import webbrowser
@@ -31,9 +33,9 @@ PAGE = HERE / "page.html"
 MAX_BODY = 64 * 1024
 TOKEN_HEADER = "X-Sidecar-Token"
 
-# The only things the page can ask for: the first-run steps (key, cap), jobs at once, the top-bar
-# buttons and stopping one job. Nothing else is an action; Sidecar never writes outside .sidecar/ for the page.
-ACTIONS = ("setup/key", "forget", "provider", "cap", "parallel", "start", "pause", "quit", "stop_job", "continue", "retry")
+# Explicit allowlist for dashboard actions. Browsing only returns a path for confirmation.
+ACTIONS = ("project", "browse", "setup/key", "forget", "provider", "cap", "parallel",
+           "start", "pause", "quit", "stop_job", "continue", "retry")
 
 
 class LocalServer(ThreadingHTTPServer):
@@ -95,35 +97,150 @@ class InstanceLock:
             self.fh = None
 
 
-class App:
-    """Holds the Sidecar, its key vault and the page's per-run token. All actions go through act()."""
+class AlreadyRunning(ValueError):
+    def __init__(self, port: int):
+        self.port = port
+        super().__init__(f"That project is open at http://127.0.0.1:{port}/. Use its dashboard or quit it first.")
 
-    def __init__(self, sidecar: W.Sidecar, vault, port: int):
-        self.w = sidecar
+
+def browse_folder() -> str:
+    # Tk must run on a main thread. The dialog must never block the scheduler.
+    script = """
+import json, tkinter as tk
+from tkinter import filedialog
+root = tk.Tk()
+root.withdraw()
+root.attributes("-topmost", True)
+print(json.dumps(filedialog.askdirectory(parent=root, title="Choose Sidecar project", mustexist=True)))
+root.destroy()
+"""
+    try:
+        result = subprocess.run([sys.executable, "-I", "-c", script], capture_output=True, check=True)
+        return json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise ValueError("Folder browser unavailable. Paste the full project path instead.") from None
+
+
+class App:
+    """One dashboard and at most one selected project. The lock outlives project changes."""
+
+    def __init__(self, vault, port: int, claude_cmd: list[str], codex_cmd: list[str] | None, permission_mode: str):
+        self.w: W.Sidecar | None = None
+        self.instance: InstanceLock | None = None
+        self.claude_cmd = claude_cmd
+        self.codex_cmd = codex_cmd
+        self.permission_mode = permission_mode
         self.vault = vault
         self.port = port
         self.token = secrets.token_urlsafe(32)
         self.quit = threading.Event()
-        self.lock = sidecar._lock
+        self.lock = threading.RLock()
+        self.browsing = threading.Lock()
+
+    def select_project(self, project: Path, root: Path | None = None, cfg: W.Config | None = None) -> None:
+        """Called at startup or under self.lock. Keep the old project until the new one is ready."""
+        # Refuse before any filesystem access so a slow target cannot stall a running job's cap checks.
+        if self.w and self.w.running:
+            raise ValueError("Pause and wait for running jobs to finish before switching projects.")
+        if self.quit.is_set():
+            raise ValueError("Sidecar is closing.")
+        if not project.is_absolute() or not project.is_dir():
+            raise ValueError("Enter the full path to an existing project folder.")
+        project = project.resolve()
+        if W.STATE_DIR_NAME in (part.lower() for part in project.parts):
+            raise ValueError("Choose the project folder that contains .sidecar.")
+        if self.w and project == self.w.repo:
+            return
+        root = root or project / W.STATE_DIR_NAME
+        if root.resolve() != root:
+            raise ValueError("The project state folder must be inside the project, without a link.")
+        # Check before acquiring the lock or recovering interrupted jobs. A linked
+        # queue, for example, would run another project's jobs under this project's cap.
+        for name in (*W.STATE_SUBDIRS, "codex", "state.json", "ledger.csv", "usage.jsonl", "sidecar.lock"):
+            path = root / name
+            if path.is_symlink() or path.resolve() != path:
+                raise ValueError(f"Choose a project with its own {W.STATE_DIR_NAME}/{name} instead of a link.")
+        instance = InstanceLock(root)
+        if not instance.acquire():
+            other = instance.running_port()
+            if other and _ping(other):
+                raise AlreadyRunning(other)
+            raise ValueError("Another Sidecar holds this folder's lock. Close it and try again.")
+        try:
+            cfg = cfg or W.load_config(project)
+            if self.w:
+                self.w.save_state()
+            keys = {}
+            for provider in W.PROVIDERS:
+                try:
+                    keys[provider] = self.vault.for_provider(provider).get() or ""
+                except W.KeyVaultError as e:
+                    print(f"{provider.capitalize()} keyring error: {e}")
+                    keys[provider] = ""
+            w = W.Sidecar(root=root, repo=project, claude_cmd=self.claude_cmd, api_key=keys["claude"],
+                          openai_key=keys["codex"], cfg=cfg, permission_mode=self.permission_mode, started=False)
+            if self.codex_cmd:
+                w.codex_cmd = self.codex_cmd
+            instance.write_info(self.port)
+        except Exception:
+            instance.release()
+            raise
+        previous = self.instance
+        self.instance, self.w = instance, w
+        self.token = secrets.token_urlsafe(32)  # stale tabs cannot act on another project's queue
+        if previous:
+            previous.release()
+        w.log(f"Sidecar page started at http://127.0.0.1:{self.port}/")
+        try:
+            print(f"Selected project: {project}", flush=True)
+        except (OSError, UnicodeError):
+            pass  # The switch succeeded even if a redirected console cannot display the path.
 
     def allowed_hosts(self) -> set[str]:
         return {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
 
     def state(self) -> dict:
         with self.lock:
+            if not self.w:
+                return {"project": None, "suggested": str(Path.cwd()), "started": False, "setup_prompt": ""}
             s = self.w.page_state()
-        s["quitting"] = self.quit.is_set()
-        s["project"] = str(self.w.repo)
-        s["prices_date"] = W.PRICES_DATE
-        # The "Get set up" button copies this; absolute paths so a coding session can act on it as is.
-        s["setup_prompt"] = W.setup_prompt(self.w.repo, self.w.root, f"http://127.0.0.1:{self.port}")
-        return s
+            s["quitting"] = self.quit.is_set()
+            s["project"] = str(self.w.repo)
+            s["prices_date"] = W.PRICES_DATE
+            error = self.w.queue_error()
+            s["setup_prompt"] = "" if error else W.setup_prompt(self.w.repo, self.w.root, f"http://127.0.0.1:{self.port}")
+            if error:
+                s.update(alert=error, status="queue unavailable", blocked=error)
+            return s
 
     def act(self, name: str, body: dict) -> dict:
         if name not in ACTIONS:
             raise LookupError(name)
-        w = self.w
+        if name == "browse":
+            if not self.browsing.acquire(blocking=False):
+                raise ValueError("A folder browser is already open.")
+            try:
+                return {"path": browse_folder()}
+            finally:
+                self.browsing.release()
         with self.lock:
+            w = self.w
+            if name == "project":
+                path = body.get("path")
+                if not isinstance(path, str) or not path.strip() or "\x00" in path:
+                    raise ValueError("Choose a project folder.")
+                try:
+                    self.select_project(Path(path.strip().strip('"')))
+                except (OSError, RuntimeError):
+                    raise ValueError("Cannot open this project. Check the folder and write permissions.") from None
+                return {"ok": True}
+            if name == "quit":
+                if w:
+                    w.log("Quit: stopping running jobs (their spend so far is counted).")
+                self.quit.set()
+                return {"ok": True}
+            if not w:
+                raise ValueError("Choose a project first.")
             if name == "provider":
                 w.set_provider(body.get("provider"))
                 return {"ok": True}
@@ -171,6 +288,8 @@ class App:
                 w.set_parallel(n)  # ValueError (shown to the page) unless a whole number 1-10
                 return {"ok": True}
             if name == "start":  # also resumes after Pause
+                if error := w.queue_error():
+                    raise ValueError(error)
                 if w.state["cap"] is None or not w.has_key():
                     raise ValueError(w.blocked_reason())
                 w.started = True
@@ -197,10 +316,6 @@ class App:
                 job_id = str(body.get("id") or "")
                 if not W.SESSION_RE.match(job_id) or not w.stop_job(job_id):
                     raise ValueError("that job is not running")
-                return {"ok": True}
-            if name == "quit":
-                w.log("Quit: stopping running jobs (their spend so far is counted).")
-                self.quit.set()
                 return {"ok": True}
         raise LookupError(name)
 
@@ -270,26 +385,32 @@ def make_handler(app: App):
             if not url.path.startswith("/api/"):
                 self._json(404, {"error": "not found"})
                 return
-            if not self._token_ok():
-                return
             try:
-                if url.path == "/api/state":
-                    self._json(200, app.state())
-                elif url.path == "/api/log":
-                    self._json(200, app.w.read_log(q.get("id", ""), int(q.get("from", "0") or 0)))
-                elif url.path == "/api/report":
-                    info = app.w.job_info(q.get("id", ""))
-                    if not info:
-                        self._json(404, {"error": "no finished job with that id"})
+                with app.lock:
+                    if not self._token_ok():
                         return
-                    self._json(200, {"meta": info["meta"], "sections": info["sections"], "path": str(info["path"]), "agents": info["agents"], "tokens": info["tokens"]})
-                elif url.path == "/api/handover":
-                    self._json(200, {"text": app.w.handover(q.get("id", ""))})
-                elif url.path == "/api/usage":
-                    with app.lock:
-                        self._json(200, app.w.usage())
-                else:
-                    self._json(404, {"error": "not found"})
+                    w = app.w
+                    if url.path == "/api/state":
+                        data = app.state()
+                    elif not w:
+                        raise ValueError("Choose a project first.")
+                    elif url.path == "/api/log":
+                        data = w.read_log(q.get("id", ""), int(q.get("from", "0") or 0))
+                    elif url.path == "/api/report":
+                        info = w.job_info(q.get("id", ""))
+                        if not info:
+                            self._json(404, {"error": "no finished job with that id"})
+                            return
+                        data = {"meta": info["meta"], "sections": info["sections"], "path": str(info["path"]),
+                                "agents": info["agents"], "tokens": info["tokens"]}
+                    elif url.path == "/api/handover":
+                        data = {"text": w.handover(q.get("id", ""))}
+                    elif url.path == "/api/usage":
+                        data = w.usage()
+                    else:
+                        self._json(404, {"error": "not found"})
+                        return
+                self._json(200, data)
             except ValueError as e:
                 self._json(400, {"error": str(e)})
 
@@ -323,11 +444,20 @@ def make_handler(app: App):
                 self._json(400, {"error": "bad JSON"})
                 return
             try:
-                self._json(200, app.act(url.path[5:], body))
+                name = url.path[5:]
+                if name == "browse":
+                    result = app.act(name, body)
+                else:
+                    with app.lock:
+                        # The project could have changed while the body was arriving.
+                        if not self._token_ok():
+                            return
+                        result = app.act(name, body)
+                self._json(200, result)
             except LookupError:
                 self._json(404, {"error": "no such action"})
             except (ValueError, W.KeyVaultError) as e:
-                self._json(400, {"error": app.w.redact(str(e))})
+                self._json(400, {"error": app.w.redact(str(e)) if app.w else str(e)})
 
     return Handler
 
@@ -339,24 +469,26 @@ def _ping(port: int) -> bool:
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
         c.request("GET", "/api/ping", headers={"Host": f"127.0.0.1:{port}"})
         r = c.getresponse()
-        return r.status == 200 and json.loads(r.read() or b"{}").get("sidecar") is True
-    except (OSError, ValueError):
+        return r.status == 200 and json.loads(r.read(1024) or b"{}") == {"sidecar": True}
+    except (OSError, ValueError, http.client.HTTPException):
         return False
 
 
 def tick_loop(app: App, stop: threading.Event) -> None:
-    w = app.w
     while not stop.is_set():
         with app.lock:
-            w.safe_tick()
-            done = w.stopping and not w.running
-        if done or app.quit.is_set():
+            if app.quit.is_set():
+                break
+            w = app.w
+            if w:
+                w.safe_tick()
+        if w and w.stopping and not w.running:
             break
         stop.wait(1.0)
 
 
 def serve(
-    project: Path,
+    project: Path | None,
     port: int,
     vault,
     claude_cmd: list[str],
@@ -368,45 +500,40 @@ def serve(
     app_out: list | None = None,
     codex_cmd: list[str] | None = None,
 ) -> int:
-    project = Path(project)
-    root = Path(root) if root else project / W.STATE_DIR_NAME
-    lock = InstanceLock(root)
-    if not lock.acquire():
-        other = lock.running_port()
-        if other and _ping(other):
-            print(f"Sidecar is already running on this folder: http://127.0.0.1:{other}/ (opening it).")
-            if open_browser:
-                webbrowser.open(f"http://127.0.0.1:{other}/")
-            return 0
-        print("Another Sidecar holds this folder's lock but does not answer. Close it, then try again.")
-        return 1
+    def reopen(other: int) -> int:
+        url = f"http://127.0.0.1:{other}/"
+        print(f"Sidecar already serves {url} Check the current project beside Start. "
+              "Use Change project to switch after running jobs finish.")
+        if project:
+            print(f"Requested folder: {project}. The running dashboard was left unchanged.")
+        if open_browser:
+            webbrowser.open(url + "#relaunch")
+        return 0
+
     try:
-        try:
-            httpd = LocalServer(("127.0.0.1", port), BaseHTTPRequestHandler)
-        except OSError:
-            print(f"Port {port} on 127.0.0.1 is taken by another program. Start Sidecar with --port <another number>.")
-            return 1
-        keys = {}
-        for provider in W.PROVIDERS:
+        httpd = LocalServer(("127.0.0.1", port), BaseHTTPRequestHandler)
+    except OSError:
+        if port and _ping(port):
+            return reopen(port)
+        print(f"Port {port} on 127.0.0.1 is taken by another program. Start Sidecar with --port <another number>.")
+        return 1
+    real_port = httpd.server_address[1]
+    app = App(vault, real_port, claude_cmd, codex_cmd, permission_mode)
+    try:
+        if project is not None:
             try:
-                keys[provider] = vault.for_provider(provider).get() or ""
-            except W.KeyVaultError as e:
-                print(f"{provider.capitalize()} keyring error: {e}")
-                keys[provider] = ""
-        w = W.Sidecar(root=root, repo=project, claude_cmd=claude_cmd, api_key=keys["claude"],
-                      openai_key=keys["codex"], cfg=cfg, permission_mode=permission_mode, started=False)
-        if codex_cmd:
-            w.codex_cmd = codex_cmd
-        real_port = httpd.server_address[1]
-        app = App(w, vault, real_port)
+                app.select_project(Path(project).resolve(), root, cfg)
+            except AlreadyRunning as e:
+                return reopen(e.port)
+            except (ValueError, OSError) as e:
+                print(f"Cannot open project: {e}")
+                return 2
         httpd.RequestHandlerClass = make_handler(app)
         httpd.daemon_threads = True
-        lock.write_info(real_port)
         if app_out is not None:
             app_out.append(app)
         url = f"http://127.0.0.1:{real_port}/"
         print(f"Sidecar page: {url}\nClosing the browser tab does not stop Sidecar. Click Quit on the page, or close this window.")
-        w.log(f"Sidecar page started at {url}")
         stop = threading.Event()
         ticker = threading.Thread(target=tick_loop, args=(app, stop), daemon=True)
         ticker.start()
@@ -423,13 +550,16 @@ def serve(
             pass
         stop.set()
         with app.lock:
-            if w.running:
-                w.kill_all()
-            w.save_state()
+            app.quit.set()
+            if app.w:
+                if app.w.running:
+                    app.w.kill_all()
+                app.w.save_state()
         time.sleep(0.3)  # lets the page read the last state
         httpd.shutdown()
-        httpd.server_close()
         print("Sidecar stopped.")
         return 0
     finally:
-        lock.release()
+        httpd.server_close()
+        if app.instance:
+            app.instance.release()

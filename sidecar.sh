@@ -1,6 +1,5 @@
 #!/bin/sh
-# Double-click (or run) to start Sidecar for the folder this file sits in and open its page.
-# Pass --project <folder> to pick another folder. Put a copy of this file in your project folder.
+# Choose a project on the page. Pass --project <folder> to select it now.
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here" || exit 1
 PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" python3 -m sidecar "$@"

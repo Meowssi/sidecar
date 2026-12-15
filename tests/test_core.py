@@ -245,6 +245,20 @@ def test_build_command_passes_room_as_safety_stop_and_never_the_key():
 # ---------- the key ----------
 
 
+@pytest.mark.parametrize("provider", core.PROVIDERS)
+def test_child_git_uses_selected_project_without_worktrees(tmp_path, monkeypatch, provider):
+    launcher, selected = tmp_path / "launcher", tmp_path / "selected"
+    for folder in (launcher, selected):
+        subprocess.run(["git", "init", "-q", str(folder)], check=True)
+    monkeypatch.setenv("GIT_DIR", str(launcher / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(launcher))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(launcher / ".git" / "index"))
+    env = core.child_env("fake", provider, tmp_path / "fake-home")
+    assert "GIT_INDEX_FILE" not in env
+    actual = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=selected, env=env, text=True)
+    assert Path(actual.strip()).resolve() == selected.resolve()
+
+
 def test_child_env_has_key_and_drops_competing_credentials(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "tok")
     monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
@@ -401,6 +415,7 @@ def test_readme_for_claude_explains_format_folders_and_start(tmp_path):
 def test_setup_prompt_has_absolute_paths_and_the_rules(tmp_path):
     root = tmp_path / core.STATE_DIR_NAME
     text = core.setup_prompt(tmp_path, root, "http://127.0.0.1:7840")
+    assert text.startswith(f"Sidecar project: {tmp_path}\n")
     for must in ("http://127.0.0.1:7840", str(root / "queue"), str(root / "README-for-claude.md"), str(root / "done"), str(root / "failed")):
         assert must in text, must
     assert "only after I click Start" in text and "spend cap" in text and "anything else in .sidecar" in text
