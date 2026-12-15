@@ -333,7 +333,9 @@ def readme_for_claude(cfg: Config | None = None) -> str:
         "- `.sidecar/failed/<id>.md`: report of a job that stopped, was not done, or had a bad job file (the reason is at the top).\n\n"
         "## Job file format\n\n"
         "Front matter between `---` lines, then the brief. `title` is required. "
-        "Set `provider: claude` or `provider: codex` per job. Use distinct files when jobs share a checkout. "
+        "Choose the provider, model and effort for each job or use the project defaults. "
+        "For independent work, you can run jobs in parallel using `provider: claude` on one and `provider: codex` on another. "
+        "Keep edits separate when jobs share a checkout. "
         "A model implies its provider. Omit both to follow the runner selected in Settings. "
         f"Claude models: {', '.join(MODELS)} (default {cfg.default_model}, effort {cfg.default_effort}). "
         f"Codex models: {', '.join(codex.MODELS)} (default {cfg.codex_model}, effort {cfg.codex_effort}). "
@@ -349,13 +351,13 @@ def setup_prompt(repo: Path, root: Path, url: str) -> str:
     session. Absolute paths, so it works whatever folder that session started in."""
     root = Path(root)
     return (
-        f"Sidecar is running for this project ({Path(repo)}) at {url}. "
-        f"To delegate, write one job file per job into {root / 'queue'}, following {root / 'README-for-claude.md'}. "
-        "Use provider: claude or provider: codex for explicit routing. Give jobs sharing a checkout different files. "
+        f"Sidecar is running for {Path(repo)} at {url}. If this is the wrong project, skip delegation and tell me.\n\n"
+        "As you work, decide what to delegate to Sidecar without waiting for me to ask. "
+        "Choose the provider, model and effort per job or use the defaults. "
+        "Run independent jobs in parallel when useful. Keep working while they run.\n\n"
+        f"Follow {root / 'README-for-claude.md'} and write one file per job in {root / 'queue'}. "
         "Jobs run only after I click Start and share my spend cap. "
-        f"Check {root / 'done'} and {root / 'failed'} for results. "
-        "Don't touch anything else in .sidecar. "
-        "From now on, delegate suitable work there when I ask or when it fits."
+        f"Review results in {root / 'done'} and {root / 'failed'}. Don't touch anything else in .sidecar."
     )
 
 

@@ -407,6 +407,17 @@ def test_setup_prompt_has_absolute_paths_and_the_rules(tmp_path):
     assert len(text.replace(str(tmp_path), "")) < 600  # short apart from the paths
 
 
+def test_setup_leaves_delegation_and_routing_to_the_active_session(tmp_path):
+    text = core.setup_prompt(tmp_path, tmp_path / core.STATE_DIR_NAME, "http://127.0.0.1:7840")
+    assert "wrong project" in text
+    assert "decide what to delegate" in text and "without waiting for me to ask" in text
+    assert "Choose the provider, model and effort per job or use the defaults" in text
+    assert "independent jobs in parallel when useful" in text
+    assert not any(field in text for field in ("provider:", "model:", "effort:"))
+    guide = core.readme_for_claude()
+    assert "provider: claude" in guide and "provider: codex" in guide
+
+
 # ---------- config ----------
 
 

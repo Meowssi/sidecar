@@ -4866,7 +4866,7 @@ async function copySetup(noteId) {
   } catch (e) { /* storage off */ }
 
   const n = $(noteId);
-  n.textContent = "Copied. Paste it into Claude Code or Codex.";
+  n.textContent = "Copied. Paste it into your active coding session.";
   clearTimeout(n._t);
   n._t = setTimeout(() => {
     n.textContent = "";
