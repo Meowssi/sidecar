@@ -25,6 +25,9 @@ if prompt.startswith("different thread"):
     sid = str(uuid.uuid4())
 emit("thread.started", thread_id=sid)
 emit("turn.started")
+if prompt.startswith("restricted"):
+    emit("turn.failed", error={"message": "400 Bad Request: codex_byok_restricted_by_api_credit_promo"})
+    sys.exit(1)
 if prompt.startswith("refused"):
     emit("turn.failed", error={"message": "Incorrect API key provided"})
     sys.exit(1)

@@ -104,6 +104,36 @@ def test_bad_job_file_goes_to_failed(tmp_path):
     drop(w, "bad", "not a job")
     w.tick()
     assert (w.dirs["failed"] / "bad.md").exists()
+    assert "no front matter" in w.job_info("bad")["meta"]["reason"]
+
+
+def test_legacy_sonnet_job_only_routes_to_claude():
+    legacy = "claude-sonnet-5-5"
+    job = core.parse_job(job_text(model=legacy), default_provider="codex")
+    assert (job.provider, job.model) == ("claude", "sonnet")
+    for text in (job_text(model=legacy, extra="provider: codex\n"), job_text(model="claude-sonnet-unknown")):
+        with pytest.raises(core.JobError):
+            core.parse_job(text)
+
+
+def test_legacy_rejection_exposes_only_the_validation_reason():
+    text = ("---\nid: bad\nresult: rejected\ncost_usd: 0\n---\nBad job file: invalid model\n\n"
+            "## File\n\n## Report\nThis heading belongs to the rejected input.")
+    meta, sections = core.split_report(text)
+    assert meta["reason"] == "Bad job file: invalid model" and not sections
+
+
+def test_later_not_done_heading_does_not_override_completed_work(tmp_path):
+    w = make(tmp_path)
+    drop(w, "a", job_text(body="FAKE echo_prompt=1\nNot done:\nOptional checks outside scope."))
+    drop(w, "b", job_text(body="FAKE result=**Not_done:**_Missing_a_check."))
+    drop(w, "c", job_text(body="FAKE result=Not_done:_blocked refuse_edit=report.md"))
+    drop(w, "d", job_text(body="FAKE result=Done.", extra="outputs: missing.md\n"))
+    run_until_idle(w)
+    assert w.job_info("a")["meta"]["result"] == "pass"
+    assert w.job_info("b")["meta"]["result"] == "not_done"
+    assert "refused" in w.job_info("c")["meta"]["reason"]
+    assert "unchanged" in w.job_info("d")["meta"]["reason"]
 
 
 def test_readme_for_claude_is_written(tmp_path):
@@ -596,6 +626,23 @@ def test_unavailable_provider_does_not_block_other_jobs(tmp_path):
     w.set_key("sk-replacement-fake", "codex")
     run_until_idle(w)
     assert w.job_info("c")["meta"]["result"] == "pass"
+
+
+def test_codex_promo_restriction_is_not_an_invalid_key(tmp_path):
+    w = make(tmp_path, codex_cmd=FAKE_CODEX, openai_key=OPENAI)
+    drop(w, "a", codex_job("restricted"))
+    drop(w, "b", job_text())
+    run_until_idle(w)
+    assert not w.refused and not w.paused
+    assert w.job_info("b")["meta"]["result"] == "pass"
+    meta = w.job_info("a")["meta"]
+    assert meta["result"] == "fail" and meta["reason"] == core.codex.CREDIT_GUIDANCE
+    assert "organization owner" in meta["reason"]
+    assert w.spent == pytest.approx(sonnet_steps(3))
+    old = ("---\nprovider: codex\nresult: fail\nreason: Failed\n---\n"
+           "## Report\nError code codex_byok_restricted_by_api_credit_promo")
+    assert core.split_report(old)[0]["reason"] == core.codex.CREDIT_GUIDANCE
+    assert core.split_report(old.replace("codex_byok", "other"))[0]["reason"] == "Failed"
 
 
 def test_stop_codex_independently_and_keep_session(tmp_path):

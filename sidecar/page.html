@@ -5253,6 +5253,9 @@ async function loadDetail() {
       ["Cost", money(r.meta.cost_usd)]
     ]);
 
+    if (j && !j.ok && (r.meta.reason || j.reason)) {
+      b.appendChild(el("p", r.meta.reason || j.reason, "message bad"));
+    }
     if (r.meta.provider === "codex" && (r.meta.cost_usd || "").includes("usage")) {
       b.appendChild(el("p", r.meta.cost_usd, "muted"));
     }

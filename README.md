@@ -87,7 +87,8 @@ Assign different files, serialize overlapping jobs in a one-slot lane, or
 | `codex` | `gpt-5.4-mini` (default), `gpt-5.3-codex` | low, medium, high, xhigh |
 
 Both default to medium effort. An explicit model selects its runner when
-`provider` is omitted. Existing Claude model names keep working. Select a
+`provider` is omitted. Older jobs using `claude-sonnet-5-5` route to Claude's
+`sonnet` alias. This does not pin a model version. Select a
 finished job and send a follow-up with **Continue** to reuse its session.
 **Retry** starts the original brief again on the same runner. To change
 providers, copy a hand-over into a new job.
@@ -99,6 +100,22 @@ providers, copy a hand-over into a new job.
 | A look around with no key and no spending | `python -m sidecar --dry-run` |
 | Remove the Anthropic key | `python -m sidecar --forget-key` |
 | Remove the OpenAI key | `python -m sidecar --forget-key codex` |
+
+### Investigate a failed job
+
+Select the job to see its reason and report. A rejected job never started.
+Correct its front matter before submitting it again. For reviews, ask for
+findings in the final message unless you need a file. Use `outputs` to list
+required files so Sidecar can check that they changed.
+
+Sidecar treats an opening `Not done:` as incomplete work. A later heading
+about excluded checks does not determine the result. Refused edits and
+unchanged required files still fail the job even if the runner reports success.
+
+If OpenAI reports `codex_byok_restricted_by_api_credit_promo`, have the
+organization owner check [API billing](https://platform.openai.com/settings/organization/billing/overview)
+before retrying. The [ChatGPT API credit benefit](https://help.openai.com/en/articles/20001626-api-credits-benefit-for-eligible-chatgpt-subscriptions)
+excludes Codex use through API keys.
 
 ### Separate Git worktrees
 
