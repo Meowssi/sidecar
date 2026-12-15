@@ -247,6 +247,7 @@ class App:
             if name in ("setup/key", "forget"):
                 provider = body.get("provider", "claude")
                 vault = self.vault.for_provider(provider)
+                key_name = "OpenAI" if W.key_slot(provider) == "codex" else "Anthropic"
             if name == "setup/key":
                 if not isinstance(body.get("key"), str):
                     raise ValueError("paste the whole key, with no spaces")
@@ -261,16 +262,16 @@ class App:
                 w.set_key(key, provider)
                 if first and w.state["provider"] is None and W.key_slot(provider) != W.key_slot(w.default_provider):
                     w.set_provider(provider)
-                w.log(f"{provider.capitalize()} API key saved.")
-                return {"ok": True, "message": f"{provider.capitalize()} key saved."}
+                w.log(f"{key_name} API key saved.")
+                return {"ok": True, "message": f"{key_name} key saved."}
             if name == "forget":
                 if any(W.key_slot(r.job.provider) == W.key_slot(provider) for r in w.running.values()):
-                    raise ValueError(f"stop the running {provider} jobs first")
+                    raise ValueError(f"stop the jobs using the {key_name} key first")
                 vault.delete()
                 w.set_key(None, provider)
                 if not w.has_key():
                     w.started = False
-                w.log(f"{provider.capitalize()} API key forgotten.")
+                w.log(f"{key_name} API key forgotten.")
                 return {"ok": True}
             if name == "key_cap":
                 if "cap" not in body:

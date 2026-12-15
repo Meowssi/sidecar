@@ -90,7 +90,9 @@ Replacing a key or changing a cap keeps the count. To start fresh, check
 keeps the individual limits and the usage history.
 
 Direct requests reserve room for input and maximum output before sending.
-The balance reflects these holds until usage arrives. Codex reports only
+If a sent request loses its usage report, its reservation remains across
+restarts. Settings shows this separately from measured costs. Check billing
+before resetting all counts to start a new spend window. Codex reports only
 at turn end, so it takes an exclusive turn on the OpenAI key. Claude can
 run alongside OpenAI. Capped Claude jobs take turns on the Anthropic key.
 Concurrent CLI costs can exceed the shared cap before usage arrives.
@@ -115,11 +117,12 @@ directory. Existing outputs are included automatically. Omit outputs for
 a read-only review. [File scope and checks](docs/providers.md#direct-api-jobs)
 describe which tasks fit this runner.
 
-### Run both at once
+### Run Claude and OpenAI at once
 
 Use [these two example jobs](docs/providers.md) with different filenames
 under `.sidecar/queue/`. Put `provider: claude` in one job's front matter
-and `provider: codex` in the other. Keep at least two slots free in **Jobs at
+and either `provider: openai` with scoped files or `provider: codex` in the
+other. Keep at least two slots free in **Jobs at
 once** and in the lane. By default both processes edit the same working tree.
 Assign different files, serialize overlapping jobs in a one-slot lane, or
 [use separate Git worktrees](#separate-git-worktrees).

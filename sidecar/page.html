@@ -4534,6 +4534,7 @@ dialog .actions {
         <button id="btnCap2">Save total</button>
       </form>
       <p class="muted" id="projectSpend"></p>
+      <p class="muted" id="unconfirmed" hidden></p>
       <div class="heading">
         <label for="claudeCap">Anthropic cap ($)</label>
         <button id="claudeRemoveCap" class="small-btn" hidden>Remove cap</button>
@@ -4766,8 +4767,13 @@ async function api(path, body) {
   return data;
 }
 
+function balance(v) {
+  return money(v < 0.01 ? v : Math.floor(v * 100 + 1e-8) / 100);
+}
+
 function money(v) {
   const n = parseFloat(v);
+  if (n > 0 && n < 0.01) return n < 0.0001 ? "<$0.0001" : "$" + n.toFixed(4);
   return v == null || v === "" || Number.isNaN(n) ? "-" : "$" + n.toFixed(2);
 }
 
@@ -4983,7 +4989,7 @@ function renderKeys(s) {
     const available = s.cap == null ? 0 : Math.max(0, Math.min(s.headroom - s.reserved,
       info.cap == null ? Infinity : info.remaining - info.reserved));
     const left = info.limited ? "Key cap reached" : s.cap == null ? "Set project total" :
-      money(available) + " available" + (info.cap == null ? " from project" : "");
+      balance(available) + " available" + (info.cap == null ? " from project" : "");
     $(provider + "Spend").textContent = money(info.used) + " spent \u00b7 " + left +
       (info.reserved ? " \u00b7 " + money(info.reserved) + " reserved" : "");
   }
@@ -5014,10 +5020,13 @@ function render() {
   $("spent").textContent = money(live);
   const left = Math.max(0, s.headroom - s.reserved);
   $("capword").textContent = s.cap == null ? "project spend" : "of " + money(s.cap) + " project total";
-  $("budgetSummary").textContent = s.cap == null ? "Set spend limits" : money(left) + " left \u00b7 Limits";
+  $("budgetSummary").textContent = s.cap == null ? "Set spend limits" : balance(left) + " left \u00b7 Limits";
   $("setupBudget").textContent = s.cap == null ? "Set spend limits" : "Manage limits";
   $("projectSpend").textContent = s.cap == null ? "Set a total before starting." :
-    money(live) + " spent \u00b7 " + money(left) + " left" + (s.reserved ? " \u00b7 " + money(s.reserved) + " reserved" : "");
+    money(live) + " spent \u00b7 " + balance(left) + " left" + (s.reserved ? " \u00b7 " + money(s.reserved) + " reserved" : "");
+
+  $("unconfirmed").hidden = !s.unconfirmed;
+  $("unconfirmed").textContent = money(s.unconfirmed) + " of the reserve covers missing OpenAI usage. Check billing before resetting all counts.";
 
   const pct = s.cap ? Math.max(0, Math.min(100, 100 * live / s.cap)) : 0;
   const fill = $("barfill");

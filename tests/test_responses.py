@@ -1,13 +1,14 @@
 """Direct runner regression tests. No requests to a provider or real keyring."""
 import json
 import threading
-from pathlib import Path
 
 import pytest
 
 from test_core import FAKE_CODEX, OPENAI, core, drop, job_text, make, run_until_idle, wait_for
 from test_page import req, live  # noqa: F401
 from sidecar import responses
+
+SEND = responses.Request.send
 
 
 def job(extra="", body="Review the supplied files."):
@@ -202,10 +203,107 @@ def test_cancel_stops_edit_and_preserves_late_usage(tmp_path, monkeypatch):
 
 def test_missing_usage_blocks_writes(tmp_path, monkeypatch):
     w = make(tmp_path, openai_key=OPENAI)
+    w.set_key_cap("codex", .05)
     stub(monkeypatch, dict(response([edit("out.md")]), usage=None))
     drop(w, "x", job("outputs: out.md"))
     run_until_idle(w)
     assert not (tmp_path / "out.md").exists() and "uncounted" in w.job_info("x")["meta"]["cost_usd"]
+    assert 0.049 < w.reserved() <= .05 and w.reserved("claude") == w.spent == 0
+    w = make(tmp_path, cap=None, openai_key=OPENAI)
+    assert w.budget_wait(core.parse_job(job())) and w.page_state()["unconfirmed"] > 0
+    assert not w.budget_wait(core.parse_job(job_text()))
+    w.set_cap(3, restart=True)
+    assert not w.reserved() and w.key_room("openai") == .05
+
+
+@pytest.mark.parametrize("path", ["locked.txt", "sub/locked.txt", "lib/private/x", "lib/sub/private/x"])
+def test_recursive_locks_include_zero_directories(tmp_path, path):
+    with pytest.raises(responses.Failure, match="protected"):
+        responses.path_for(tmp_path, path, ("/**/locked.txt", "/lib/**/private/**"))
+
+
+@pytest.mark.parametrize("note", [True, False])
+def test_interrupted_retry_keeps_direct_scope(tmp_path, note):
+    w = make(tmp_path, openai_key=OPENAI)
+    text = job("inputs: a.txt\noutputs: b.txt\ntimeout_min: 3")
+    (w.dirs["running"] / "task.md").write_text(text)
+    if note:
+        w._save_run(core.parse_job(text, "task"), "", "Check", .04)
+    w = make(tmp_path, cap=None, openai_key=OPENAI)
+    assert w.reserved() == (.04 if note else 0)
+    w.retry("task")
+    retry = core.parse_job((w.dirs["queue"] / "task.md").read_text())
+    assert retry.provider == "openai" and retry.timeout_min == 3
+    assert retry.inputs == ("a.txt",) and retry.outputs == ("b.txt",)
+
+
+def test_parallel_direct_jobs_share_room_and_serialize_overlaps(tmp_path, monkeypatch):
+    w = make(tmp_path, openai_key=OPENAI, cfg=core.Config(lanes={"main": 4}))
+    w.set_parallel(4)
+    w.set_key_cap("openai", .12)
+    pending = [threading.Event(), threading.Event()]
+    limits = []
+    release = threading.Event()
+
+    def send(self, body, *args):
+        limits.append(body["max_output_tokens"])
+        pending[len(limits) - 1].set()
+        release.wait(5)
+        return response([edit(path) for path in json.loads(body["input"])["outputs"]])
+
+    monkeypatch.setattr(responses.Request, "send", send)
+    drop(w, "first", job("outputs: report.md"))
+    w.tick()
+    try:
+        assert pending[0].wait(3)
+        drop(w, "overlap", job("inputs: report.md"))
+        drop(w, "other", job("outputs: other.md"))
+        w.tick()
+        assert pending[1].wait(3)
+        assert set(w.running) == {"first", "other"}
+        assert 0 < limits[1] < limits[0] and 0 < w.reserved() <= .12
+        assert "same files" in w.page_state()["queued"][0]["budget_wait"]
+    finally:
+        release.set()
+    w.paused = True
+    wait_for(lambda: not w.running, w)
+    assert w.spent == pytest.approx(.00996) and not w.reserved()
+    assert not w.budget_wait(core.parse_job(job("inputs: report.md")))
+
+
+@pytest.mark.parametrize("status", [401, 307, 500])
+def test_fixed_transport_and_shared_key_refusal(tmp_path, monkeypatch, status):
+    calls = []
+
+    class Connection:
+        def __init__(self, host, timeout):
+            assert host == "api.openai.com" and timeout <= 90
+            self.status = status
+
+        def connect(self):
+            pass
+
+        def request(self, method, path, body, headers):
+            assert (method, path) == ("POST", "/v1/responses")
+            assert headers["Authorization"] == "Bearer " + OPENAI and OPENAI.encode() not in body
+            calls.append(path)
+
+        def getresponse(self):
+            return self
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(responses.http.client, "HTTPSConnection", Connection)
+    monkeypatch.setattr(responses.Request, "send", SEND)
+    w = make(tmp_path, openai_key=OPENAI)
+    drop(w, "direct", job())
+    run_until_idle(w)
+    assert calls == ["/v1/responses"]
+    assert bool(w.reserved()) == (status == 500)
+    for runner in ("codex", "openai"):
+        assert bool(w.provider_block(runner)) == (status == 401)
+    assert not w.provider_block("claude")
 
 
 def test_one_openai_key_and_cap_in_both_routes(live):

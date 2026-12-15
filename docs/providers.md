@@ -18,7 +18,11 @@ individually. Inspect partial changes after interruption or disk errors.
 For tasks needing a test suite, run it separately or use a CLI runner.
 
 Retry takes fresh snapshots of the same paths. A cancelled request can still
-incur costs. Missing usage is reported and prevents edits. Estimates use
+incur costs. Missing usage prevents edits. A sent request with unknown
+usage retains its reservation across restarts until you reset all counts.
+Sidecar serializes declared reads and writes that overlap a direct job's
+outputs and waits for other declared writers to its inputs. CLI jobs may
+edit undeclared files, so keep their work separate. Estimates use
 standard model rates including cached input. Allowances apply per project
 and are shared with Codex. No subscription login or automatic fallback.
 
@@ -68,7 +72,7 @@ and are shared with Codex. No subscription login or automatic fallback.
 
 - Store keys in distinct system keyring entries, preserving Claude's existing
   entry. Pass only the selected credential to each CLI. Never return keys to
-  the page. Use API billing for both runners, without a subscription fallback.
+  the page. Use API billing for all runners, without a subscription fallback.
 - Leave jobs for missing or refused keys queued with a visible reason.
   Other providers can keep running. Never reroute a job to another account.
 - Reuse global concurrency, lane limits, timeout, output checks and the project

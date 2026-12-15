@@ -14,7 +14,6 @@ import socket
 import stat
 import tempfile
 import threading
-import time
 import tomllib
 
 MODELS = ("gpt-5.4-mini", "gpt-5.4")
@@ -36,6 +35,25 @@ def _locked(name, patterns):
         pattern = rule.lstrip("/").removesuffix("/**").rstrip("/")
         if not pattern:
             return True
+        # A recursive directory wildcard also matches zero directories.
+        segments = pattern.split("/")
+        positions = {0}
+        for part in name.split("/"):
+            if not rule.startswith("/"):
+                positions.add(0)
+            following = set()
+            for i in range(len(segments)):
+                if i not in positions:
+                    continue
+                if segments[i] == "**":
+                    positions.add(i + 1)
+                    following.add(i)
+                elif fnmatch.fnmatchcase(part, segments[i]):
+                    following.add(i + 1)
+            if len(segments) in following:
+                return True
+            positions = following
+        # Retain conservative matches for patterns spanning separators.
         for part in [name, *(p.as_posix() for p in Path(name).parents)]:
             if fnmatch.fnmatchcase(part, pattern) or (
                 not rule.startswith("/") and fnmatch.fnmatchcase(part, "*/" + pattern)
@@ -125,6 +143,7 @@ def payload(job, files, rules, rates, room, redact):
 class Request:
     def __init__(self):
         self.connection = None
+        self.pending_usage = False
         self.cancelled = threading.Event()
 
     def cancel(self):
@@ -144,9 +163,12 @@ class Request:
             conn.connect()
             if self.cancelled.is_set():
                 raise Failure("Request stopped before sending.")
+            self.pending_usage = True
             conn.request("POST", "/v1/responses", body=json.dumps(body).encode("utf-8"),
                          headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
             response = conn.getresponse()
+            if 300 <= response.status < 500:
+                self.pending_usage = False
             if response.status == 401:
                 raise Failure("Invalid API key for OpenAI Responses.")
             if response.status != 200:
@@ -218,16 +240,18 @@ def apply(changes, files, run, locked, tmp, redact, check):
             with tempfile.NamedTemporaryFile(dir=tmp, delete=False) as f:
                 staged[name] = Path(f.name)
                 f.write(text.encode("utf-8"))
-            if files[name] is not None:
-                os.chmod(staged[name], stat.S_IMODE((run.cwd / name).stat().st_mode) & 0o777)
         if files != read_files(run, locked, redact):
             raise Failure("A scoped file changed during the request. Review it and retry.")
         for name, src in staged.items():
             target = path_for(run.cwd, name, locked)
-            check()
             if files[name] is None:
+                check()
                 os.link(src, target)  # exclusive creation, never overwrite a new file
             else:
+                if target.read_bytes() != files[name].encode("utf-8"):
+                    raise Failure("An output changed. Inspect partial edits before retrying.")
+                os.chmod(src, stat.S_IMODE(target.stat().st_mode) & 0o777)
+                check()
                 os.replace(src, target)
     finally:
         for path in staged.values():
