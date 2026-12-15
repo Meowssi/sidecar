@@ -2416,7 +2416,8 @@ async function api(path, body) {
 }
 
 function money(v) {
-  return v == null || v === "" ? "-" : "$" + Number(v).toFixed(2);
+  const n = parseFloat(v);
+  return v == null || v === "" || Number.isNaN(n) ? "-" : "$" + n.toFixed(2);
 }
 
 function el(tag, text, cls) {
