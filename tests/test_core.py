@@ -627,3 +627,44 @@ def test_codex_restart_preserves_dispatched_runner(tmp_path):
     assert meta["provider"] == "codex" and meta["model"] == "gpt-5.4-mini"
     w2.continue_job("x")
     assert w2.page_state()["queued"][0]["provider"] == "codex"
+
+
+def test_cli_resolution_does_not_search_current_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    name = "codex.cmd" if os.name == "nt" else "codex"
+    local = tmp_path / name
+    local.touch(mode=0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", "", "bin", str(folder)]))
+    assert core.default_cli("codex") == []
+    installed = folder / name
+    installed.touch(mode=0o755)
+    assert core.default_cli("codex") == [str(installed)]
+
+
+def test_missing_cli_is_a_local_failure(tmp_path):
+    w = make(tmp_path, codex_cmd=[], openai_key=OPENAI)
+    drop(w, "x", codex_job())
+    run_until_idle(w)
+    info = w.job_info("x")
+    assert info["meta"]["result"] == "error"
+    assert "codex on PATH" in info["sections"]["Stderr (last 40 lines)"]
+    assert w.spent == 0 and not w.refused
+
+
+def test_wrong_codex_thread_cannot_replace_session_usage(tmp_path):
+    w = make(tmp_path, codex_cmd=FAKE_CODEX, openai_key=OPENAI)
+    drop(w, "x", codex_job())
+    run_until_idle(w)
+    sid = w.job_info("x")["meta"]["session_id"]
+    w.continue_job("x", "different thread")
+    assert not w.page_state()["jobs"]  # only one row while a follow-up is queued
+    run_until_idle(w)
+    info = w.job_info("x")
+    assert info["meta"]["result"] == "fail" and info["meta"]["session_id"] == sid
+    assert "expected session" in info["sections"]["Report"]
+    assert w.spent == pytest.approx(3 * CODEX_COST)
+    w.continue_job("x", "Continue on the original thread")
+    run_until_idle(w)
+    assert w.spent == pytest.approx(4 * CODEX_COST)

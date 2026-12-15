@@ -24,7 +24,6 @@ import math
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -1171,6 +1170,7 @@ class Run:
     stopped_by_user: bool = False
     stopped_for_cap: bool = False  # the cap was lowered below what the running jobs hold
     codex_message: str = ""
+    codex_thread: str = ""
     previous_usage: dict = field(default_factory=dict)
     key: str = field(default="", repr=False)  # the key this job was started with (redacted even after a key change)
     live: StreamState = field(default_factory=StreamState)
@@ -1243,7 +1243,7 @@ class Sidecar:
     cap_reached: bool = False
     waiting_room: bool = False  # under the cap, but running jobs hold the rest of it; clears each tick
     message: str = ""
-    codex_cmd: list[str] = field(default_factory=lambda: [shutil.which("codex") or "codex"])
+    codex_cmd: list[str] = field(default_factory=lambda: default_cli("codex"))
     openai_key: str = field(default="", repr=False)
     refused: set[str] = field(default_factory=set)
 
@@ -1258,7 +1258,7 @@ class Sidecar:
             self.dirs[name].mkdir(parents=True, exist_ok=True)
         self.ledger = self.root / "ledger.csv"
         self.usage_file = self.root / "usage.jsonl"
-        self._keys = [key for key in (self.api_key, self.openai_key) if key]
+        self._keys = sorted((key for key in (self.api_key, self.openai_key) if key), key=len, reverse=True)
         self.activity: list[dict] = []  # newest last
         self._lock = threading.RLock()
         self.state = self._load_state()
@@ -1355,7 +1355,7 @@ class Sidecar:
             self.api_key = key or ""
         self.refused.discard(provider)
         if key and key not in self._keys:
-            self._keys.append(key)
+            self._keys = sorted([*self._keys, key], key=len, reverse=True)
 
     def set_cap(self, cap: float, restart: bool = False) -> None:
         """Set the spend cap. The count restarts from $0 when asked, or when no cap was set yet.
@@ -1687,19 +1687,31 @@ class Sidecar:
     def _pump(self, run: Run, reader: "LineReader", final: bool = False) -> None:
         """Read the job's new stdout lines: redact each whole line first, then log and parse it."""
         for raw_line in reader.read(final):
-            text = self.redact(redact(raw_line.decode("utf-8", errors="replace").rstrip("\r"), run.key))
+            text = self.redact(raw_line.decode("utf-8", errors="replace").rstrip("\r"))
             if not text.strip():
                 continue
             try:
                 ev = json.loads(text)
+                if "\\u" in text:
+                    # A JSON escape can hide a credential until after decoding.
+                    ev = json.loads(self.redact(json.dumps(ev, ensure_ascii=False)))
             except ValueError:
                 ev = None
             if not isinstance(ev, dict):
                 ev = {"type": "raw", "text": text[:MAX_LOG_LINE]}
             if run.job.provider == "codex":
-                ev = codex.event(ev, run.job.model, run.codex_message, run.previous_usage)
+                if ev.get("type") == "thread.started":
+                    thread = ev.get("thread_id")
+                    if isinstance(thread, str) and SESSION_RE.fullmatch(thread) and not thread.startswith("-"):
+                        run.codex_thread = thread
+                same_thread = bool(run.codex_thread) and (not run.job.resume or run.job.resume == run.codex_thread)
+                ev = codex.event(ev, run.job.model, run.codex_message, run.previous_usage if same_thread else {})
                 if ev is None:
                     continue
+                if ev.get("codex_totals") and not same_thread:
+                    # Keep reported spend, but never assign another thread's baseline to this one.
+                    ev.pop("codex_totals")
+                    ev.update(is_error=True, result="Codex did not confirm the expected session ID.")
                 if ev["type"] == "assistant":
                     for block in ev["message"]["content"]:
                         if block["type"] == "text":
@@ -1717,7 +1729,7 @@ class Sidecar:
                     continue
                 ev = {"type": "stream_event", "event": small, "parent_tool_use_id": ev.get("parent_tool_use_id"), "session_id": ev.get("session_id")}
             sid = ev.get("session_id")
-            if not run.live.session_id and isinstance(sid, str) and SESSION_RE.match(sid):
+            if not run.live.session_id and isinstance(sid, str) and SESSION_RE.fullmatch(sid) and not sid.startswith("-"):
                 # On disk before feed() makes it live, so whoever sees the live id (a stop, the
                 # page, a crash restart) finds the same id in the sidecar.
                 try:
@@ -1744,6 +1756,10 @@ class Sidecar:
         reader: LineReader | None = None
         try:
             job = run.job
+            executable = self.codex_cmd if job.provider == "codex" else self.claude_cmd
+            if not executable:
+                run.outcome, run.stderr = "error", f"Could not find {job.provider} on PATH. Install the CLI and restart Sidecar."
+                return
             home = None
             if job.provider == "codex":
                 home = self.codex_home(job.id)
@@ -1752,9 +1768,9 @@ class Sidecar:
                     if usage.exists():
                         run.previous_usage = json.loads(usage.read_text(encoding="utf-8"))
                 atomic_write(home / "config.toml", codex.config(self.cfg.locked_paths))
-                cmd = codex.command(self.codex_cmd, job.model, job.effort, job.resume)
+                cmd = codex.command(executable, job.model, job.effort, job.resume)
             else:
-                cmd = build_command(self.claude_cmd, job, run.room, self.permission_mode,
+                cmd = build_command(executable, job, run.room, self.permission_mode,
                                     settings_path=self.job_settings, cfg=self.cfg)
             env = child_env(run.key, job.provider, home)
             raw["in"].write_bytes((job.body + job_rules(self.cfg, job.provider)).encode("utf-8"))
@@ -2087,7 +2103,7 @@ class Sidecar:
         if not info:
             raise ValueError("no finished job with that id")
         sid = info["meta"].get("session_id", "")
-        if not SESSION_RE.match(sid or ""):
+        if not SESSION_RE.fullmatch(sid or "") or sid.startswith("-"):
             raise ValueError("this job has no session id, so it cannot be continued; Retry starts it over")
         message = (message or "").strip() or "Carry on with the job from where you stopped. Finish it, then give your report."
         if len(message) > 20000:
@@ -2337,7 +2353,8 @@ class Sidecar:
                 queued.append({"id": f.stem, "title": self.redact(j.title), "provider": j.provider, "blocked": self.provider_block(j.provider), "model": j.model, "lane": j.lane, "continue": bool(j.resume)})
             except (JobError, OSError):
                 queued.append({"id": f.stem, "title": self.redact(f.stem), "model": "?", "lane": "?", "continue": False})
-        jobs = self.jobs()
+        active = set(self.running) | {j["id"] for j in queued}
+        jobs = [j for j in self.jobs() if j["id"] not in active]
         cap = self.state["cap"]
         return {
             "status": self.status_word(),
@@ -2434,8 +2451,18 @@ def _split_cmd(s: str) -> list[str]:
     return shlex.split(s)
 
 
-def _default_claude() -> list[str]:
-    return [shutil.which("claude") or "claude"]
+def default_cli(name: str) -> list[str]:
+    """Resolve the installed CLI without implicitly searching the project on Windows."""
+    suffixes = (".exe", ".cmd", ".bat", ".com") if os.name == "nt" else ("",)
+    for entry in os.get_exec_path():
+        folder = Path(entry.strip('"') if os.name == "nt" else entry)
+        if not folder.is_absolute():
+            continue
+        for suffix in suffixes:
+            candidate = folder / (name + suffix)
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return [str(candidate)]
+    return []  # Do not fall back to a bare name at launch.
 
 
 def dry_run(claude_cmd: list[str] | None) -> int:
@@ -2517,7 +2544,7 @@ def main(argv: list[str] | None = None) -> int:
         port=args.port,
         vault=vault,
         codex_cmd=_split_cmd(args.codex_cmd) if args.codex_cmd else None,
-        claude_cmd=claude_cmd or _default_claude(),
+        claude_cmd=claude_cmd or default_cli("claude"),
         cfg=cfg,
         permission_mode=args.permission_mode,
         open_browser=not args.no_browser,

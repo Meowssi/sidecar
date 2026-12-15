@@ -21,6 +21,8 @@ prompt = sys.stdin.read()
 assert "apply_patch" in prompt
 resume = "resume" in args
 sid = args[-2] if resume else str(uuid.uuid4())
+if prompt.startswith("different thread"):
+    sid = str(uuid.uuid4())
 emit("thread.started", thread_id=sid)
 emit("turn.started")
 if prompt.startswith("refused"):
@@ -30,7 +32,8 @@ emit("item.started", item={"type": "command_execution", "command": "pytest"})
 if prompt.startswith("wait"):
     time.sleep(12)
 emit("item.completed", item={"type": "file_change", "changes": [{"path": "docs/export.md", "kind": "update"}]})
-emit("item.completed", item={"type": "agent_message", "text": "Finished " + os.environ["CODEX_API_KEY"]})
+payload = {"type": "item.completed", "item": {"type": "agent_message", "text": "Finished " + os.environ["CODEX_API_KEY"]}}
+print(json.dumps(payload).replace("sk-", r"\u0073k-"), flush=True)
 if prompt.startswith("broken"):
     emit("turn.completed")
     sys.exit(0)

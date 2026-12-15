@@ -4988,13 +4988,13 @@ function render() {
     });
   }
 
-  const pending = new Set(rows.map((row) => row.id));
   for (const j of s.jobs) {
-    if (pending.has(j.id)) continue;
     rows.push({
       id: j.id,
       title: j.title,
       provider: j.result === "rejected" ? "" : j.provider,
+      finished: j.finished,
+      session: j.session_id,
       state: j.ok ? "Done" : "Failed",
       cost: money(j.cost)
     });
@@ -5012,6 +5012,7 @@ function render() {
     b.addEventListener("click", () => {
       allView = true;
       selected = null;
+      detailKey = "";
       render();
     });
 
@@ -5192,7 +5193,10 @@ async function loadDetail() {
       b.appendChild(sec);
     }
   } catch (e) {
-    if (selected === id && detailKey === key) b.appendChild(el("p", e.message, "empty"));
+    if (selected === id && detailKey === key) {
+      detailKey = "";
+      b.appendChild(el("p", e.message, "empty"));
+    }
   }
 }
 
