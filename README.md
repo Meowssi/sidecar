@@ -49,8 +49,10 @@ Windows or `sidecar.sh` on macOS and Linux to launch in the current folder.
    across projects on this account.
 2. Set a spend cap in dollars. In Settings, choose the default runner for this
    project. A change applies to waiting jobs without a provider or model.
-3. Click **Get set up** and paste the copied message into Claude Code or
-   Codex, or write the job files yourself.
+3. Click **Get set up** and check that the copied project path matches your
+   active coding session. Paste the message there. The session can decide
+   what to delegate, which jobs to run in parallel and when to use defaults.
+   You can also write job files yourself.
 4. Click **Start**. A missing or refused key holds jobs for that runner until
    you save a working key. Other jobs can proceed.
 
