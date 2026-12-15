@@ -33,8 +33,7 @@ PAGE = HERE / "page.html"
 MAX_BODY = 64 * 1024
 TOKEN_HEADER = "X-Sidecar-Token"
 
-# The only things the page can ask for: the first-run steps (key, cap), jobs at once, the top-bar
-# buttons and stopping one job. Nothing else is an action; Sidecar never writes outside .sidecar/ for the page.
+# Explicit allowlist for dashboard actions. Browsing only returns a path for confirmation.
 ACTIONS = ("project", "browse", "setup/key", "forget", "provider", "cap", "parallel",
            "start", "pause", "quit", "stop_job", "continue", "retry")
 
@@ -140,6 +139,11 @@ class App:
 
     def select_project(self, project: Path, root: Path | None = None, cfg: W.Config | None = None) -> None:
         """Called at startup or under self.lock. Keep the old project until the new one is ready."""
+        # Refuse before any filesystem access so a slow target cannot stall a running job's cap checks.
+        if self.w and self.w.running:
+            raise ValueError("Pause and wait for running jobs to finish before switching projects.")
+        if self.quit.is_set():
+            raise ValueError("Sidecar is closing.")
         if not project.is_absolute() or not project.is_dir():
             raise ValueError("Enter the full path to an existing project folder.")
         project = project.resolve()
@@ -147,13 +151,15 @@ class App:
             raise ValueError("Choose the project folder that contains .sidecar.")
         if self.w and project == self.w.repo:
             return
-        if self.w and self.w.running:
-            raise ValueError("Pause and wait for running jobs to finish before switching projects.")
-        if self.quit.is_set():
-            raise ValueError("Sidecar is closing.")
         root = root or project / W.STATE_DIR_NAME
         if root.resolve() != root:
             raise ValueError("The project state folder must be inside the project, without a link.")
+        # Check before acquiring the lock or recovering interrupted jobs. A linked
+        # queue, for example, would run another project's jobs under this project's cap.
+        for name in (*W.STATE_SUBDIRS, "codex", "state.json", "ledger.csv", "usage.jsonl", "sidecar.lock"):
+            path = root / name
+            if path.is_symlink() or path.resolve() != path:
+                raise ValueError(f"Choose a project with its own {W.STATE_DIR_NAME}/{name} instead of a link.")
         instance = InstanceLock(root)
         if not instance.acquire():
             other = instance.running_port()
@@ -185,7 +191,10 @@ class App:
         if previous:
             previous.release()
         w.log(f"Sidecar page started at http://127.0.0.1:{self.port}/")
-        print(f"Selected project: {project}", flush=True)
+        try:
+            print(f"Selected project: {project}", flush=True)
+        except (OSError, UnicodeError):
+            pass  # The switch succeeded even if a redirected console cannot display the path.
 
     def allowed_hosts(self) -> set[str]:
         return {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
@@ -198,7 +207,10 @@ class App:
             s["quitting"] = self.quit.is_set()
             s["project"] = str(self.w.repo)
             s["prices_date"] = W.PRICES_DATE
-            s["setup_prompt"] = W.setup_prompt(self.w.repo, self.w.root, f"http://127.0.0.1:{self.port}")
+            error = self.w.queue_error()
+            s["setup_prompt"] = "" if error else W.setup_prompt(self.w.repo, self.w.root, f"http://127.0.0.1:{self.port}")
+            if error:
+                s.update(alert=error, status="queue unavailable", blocked=error)
             return s
 
     def act(self, name: str, body: dict) -> dict:
@@ -276,6 +288,8 @@ class App:
                 w.set_parallel(n)  # ValueError (shown to the page) unless a whole number 1-10
                 return {"ok": True}
             if name == "start":  # also resumes after Pause
+                if error := w.queue_error():
+                    raise ValueError(error)
                 if w.state["cap"] is None or not w.has_key():
                     raise ValueError(w.blocked_reason())
                 w.started = True

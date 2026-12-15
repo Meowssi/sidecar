@@ -239,6 +239,45 @@ def test_bad_or_busy_project_preserves_active_dashboard(live):
     assert app.w.repo == first and app.token == before
 
 
+def link_folder(link, target):
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as e:
+        pytest.skip(f"Directory links unavailable: {e}")
+
+
+def test_switch_rejects_another_projects_queue(live):
+    app, _, first = live
+    second = first / "second"
+    root = second / core.STATE_DIR_NAME
+    root.mkdir(parents=True)
+    link_folder(root / "queue", app.w.dirs["queue"])
+    old = app.token
+    status, _, data = req(app, "POST", "/api/project", {"path": str(second)})
+    assert status == 400 and "queue" in json.loads(data)["error"]
+    assert app.token == old and app.w.repo == first
+
+
+def test_queue_replaced_after_selection_blocks_start_and_setup(live):
+    app, _, first = live
+    other = first / "other"
+    other.mkdir()
+    foreign = other / "job.md"
+    foreign.write_text("---\ntitle: Other project\n---\nDo it.")
+    app.act("setup/key", {"key": KEY})
+    app.act("cap", {"cap": 5})
+    with app.lock:
+        queue = app.w.dirs["queue"]
+        queue.rmdir()
+        link_folder(queue, other)
+        app.w.started = True
+        app.w.tick()
+        assert not app.w.running and foreign.exists()
+    state = app.state()
+    assert not state["queued"] and not state["setup_prompt"] and state["alert"]
+    assert req(app, "POST", "/api/start", {})[0] == 400
+
+
 def test_switch_does_not_interrupt_in_flight_job(live):
     app, _, first = live
     other = first / "other"

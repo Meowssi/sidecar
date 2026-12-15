@@ -41,6 +41,7 @@ HERE = Path(__file__).resolve().parent
 APP_NAME = "Sidecar"
 APP_SLUG = "sidecar"
 STATE_DIR_NAME = f".{APP_SLUG}"
+STATE_SUBDIRS = ("queue", "running", "done", "failed", "tmp", "logs", "history", "held", "briefs")
 CONFIG_NAME = f"{APP_SLUG}.toml"  # optional project rules file
 DEFAULT_PORT = 7840
 
@@ -578,7 +579,10 @@ def redact(text: str, key: str | None) -> str:
 
 
 def child_env(key: str, provider: str = "claude", codex_home: Path | None = None) -> dict:
+    # The launcher may be in a different repository even without configured worktrees.
     drop = {*COMPETING_ENV, "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+            "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX",
+            "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
             "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_HOME", "CODEX_THREAD_ID"}
     env = {k: v for k, v in os.environ.items() if k.upper() not in drop}
     env["SIDECAR_JOB"] = "1"
@@ -1317,7 +1321,7 @@ class Sidecar:
         if self.cfg is None:
             self.cfg = load_config(self.repo)
         self.dirs = {"root": self.root}
-        for name in ("queue", "running", "done", "failed", "tmp", "logs", "history", "held", "briefs"):
+        for name in STATE_SUBDIRS:
             self.dirs[name] = self.root / name
             self.dirs[name].mkdir(parents=True, exist_ok=True)
         self.ledger = self.root / "ledger.csv"
@@ -1591,6 +1595,16 @@ class Sidecar:
         return ""
 
     # ---- queue
+    def queue_error(self) -> str:
+        """A link or junction may replace a project's queue while the dashboard is open."""
+        queue = self.dirs["queue"]
+        try:
+            if queue.is_dir() and queue.resolve(strict=True) == queue.absolute():
+                return ""
+        except (OSError, RuntimeError):
+            pass
+        return "Queue unavailable. Restore this project's queue folder without links."
+
     def queued_files(self) -> list[Path]:
         def mtime(p: Path) -> float:
             try:
@@ -1598,7 +1612,10 @@ class Sidecar:
             except OSError:
                 return 0.0
 
-        return sorted(self.dirs["queue"].glob("*.md"), key=lambda p: (mtime(p), p.name))
+        if self.queue_error():
+            return []
+        jobs = (p for p in self.dirs["queue"].glob("*.md") if not p.is_symlink())
+        return sorted(jobs, key=lambda p: (mtime(p), p.name))
 
     def lane_count(self, lane: str) -> int:
         return sum(1 for r in self.running.values() if r.job.lane == lane)
@@ -1858,10 +1875,6 @@ class Sidecar:
                 cmd = build_command(executable, job, run.room, self.permission_mode,
                                     settings_path=self.job_settings, cfg=self.cfg)
             env = child_env(run.key, job.provider, home)
-            if self.cfg.worktrees:
-                # A parent Git process may have exported a different working tree or index.
-                for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"):
-                    env.pop(name, None)
             raw["in"].write_bytes((job.body + job_rules(self.cfg, job.provider)).encode("utf-8"))
             extra = {} if os.name == "nt" else {"start_new_session": True}
             with raw["in"].open("rb") as fin, raw["out"].open("wb") as fout, raw["err"].open("wb") as ferr:
@@ -2151,6 +2164,8 @@ class Sidecar:
         return {"meta": meta, "sections": sections, "path": p, "agents": agents, "tokens": st.tokens()}
 
     def _queue_text(self, job_id: str, meta: dict, body: str, resume: str = "") -> Path:
+        if error := self.queue_error():
+            raise ValueError(error)
         dest = self.dirs["queue"] / f"{job_id}.md"
         if dest.exists() or job_id in self.running:
             raise ValueError("that job is already queued or running")

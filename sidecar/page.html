@@ -4914,7 +4914,10 @@ async function copySetup(noteId) {
     say("Could not verify the active project. Try again.", true);
     return;
   }
-  if (!text) return;
+  if (!text) {
+    say("Cannot copy setup while the project queue is unavailable.", true);
+    return;
+  }
 
   if (!(await copyText(text))) {
     say("Could not copy. Try again.", true);
@@ -5015,8 +5018,9 @@ function render() {
 
   // Paused: running jobs finish, no new ones start. The button flips to Resume (the start action).
   const paused = !!(s.started && s.paused);
-  $("btnStart").disabled = s.cap == null || !s.key_saved || s.started;
-  $("btnPause").disabled = !s.started;
+  $("btnSetup").disabled = $("btnSetup2").disabled = !s.setup_prompt;
+  $("btnStart").disabled = !s.setup_prompt || s.cap == null || !s.key_saved || s.started;
+  $("btnPause").disabled = !s.started || (paused && !s.setup_prompt);
   $("btnPause").dataset.mode = paused ? "resume" : "pause";
   $("pauseWord").textContent = paused ? "Resume" : "Pause";
   $("btnPause").classList.toggle("primary", paused);
@@ -5504,7 +5508,9 @@ function projectError(message) {
 }
 
 $("btnProject").addEventListener("click", () => { if (S) chooseProject(false); });
-$("dlgProject").addEventListener("cancel", (e) => { if (!S.project) e.preventDefault(); });
+$("dlgProject").addEventListener("cancel", (e) => {
+  if (!S.project || $("cancelProject").disabled) e.preventDefault();
+});
 $("dlgStale").addEventListener("cancel", (e) => e.preventDefault());
 $("reloadProject").addEventListener("click", () => location.reload());
 $("cancelProject").addEventListener("click", async () => {
@@ -5520,22 +5526,30 @@ $("launchFolder").addEventListener("click", () => {
   $("projectPath").value = S.suggested;
   $("projectPath").focus();
 });
+// Do not submit an earlier path while Browse is pending, or offer to cancel a switch in progress.
+function projectPending(pending) {
+  for (const control of $("projectForm").elements) control.disabled = pending;
+}
+
 $("btnBrowse").addEventListener("click", async () => {
-  $("btnBrowse").disabled = true;
+  projectPending(true);
   try {
     const result = await api("/api/browse", {});
-    if (result.path) $("projectPath").value = result.path;
+    if (result.path) {
+      $("projectPath").value = result.path;
+      $("projectError").hidden = true;
+    }
   } catch (e) { projectError(e.message); }
-  finally { $("btnBrowse").disabled = false; }
+  finally { projectPending(false); }
 });
 onSubmit("projectForm", async () => {
-  $("useProject").disabled = true;
+  projectPending(true);
   try {
     await api("/api/project", { path: $("projectPath").value });
     location.reload();
   } catch (e) {
     projectError(e.message);
-    $("useProject").disabled = false;
+    projectPending(false);
   }
 });
 

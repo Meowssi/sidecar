@@ -245,6 +245,20 @@ def test_build_command_passes_room_as_safety_stop_and_never_the_key():
 # ---------- the key ----------
 
 
+@pytest.mark.parametrize("provider", core.PROVIDERS)
+def test_child_git_uses_selected_project_without_worktrees(tmp_path, monkeypatch, provider):
+    launcher, selected = tmp_path / "launcher", tmp_path / "selected"
+    for folder in (launcher, selected):
+        subprocess.run(["git", "init", "-q", str(folder)], check=True)
+    monkeypatch.setenv("GIT_DIR", str(launcher / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(launcher))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(launcher / ".git" / "index"))
+    env = core.child_env("fake", provider, tmp_path / "fake-home")
+    assert "GIT_INDEX_FILE" not in env
+    actual = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=selected, env=env, text=True)
+    assert Path(actual.strip()).resolve() == selected.resolve()
+
+
 def test_child_env_has_key_and_drops_competing_credentials(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "tok")
     monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
