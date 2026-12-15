@@ -12,12 +12,8 @@
   <img alt="Uses your own API key" src="https://img.shields.io/badge/API%20key-your%20own-2fb677">
 </p>
 
-<!-- TODO: add docs/dark.png and docs/light.png (screenshots of the page with demo data). -->
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/dark.png">
-    <img alt="The Sidecar page: the job list on the left, the selected job's steps and cost on the right, the spend bar at the top" src="docs/light.png" width="900">
-  </picture>
+  <img alt="The Sidecar page: the job list on the left, the selected job's steps and cost on the right, the spend bar at the top" src="docs/themes/apple-dark.png" width="900">
 </p>
 
 ## Why
@@ -95,7 +91,22 @@ Sidecar keeps everything in `.sidecar/` inside the project and writes nothing ou
 
 ## Themes
 
-Five themes, each with a light and a dark mode. Pick one with the switch in the page header.
+Five themes, each with a light and a dark mode. Open Settings (the gear button) and pick one. The sun and moon button switches light and dark. The screenshots use demo data.
+
+<table>
+  <tr>
+    <td align="center"><img alt="Apple theme, dark" src="docs/themes/apple-dark.png" width="440"><br>Apple, dark</td>
+    <td align="center"><img alt="Paper theme, dark" src="docs/themes/paper-dark.png" width="440"><br>Paper, dark</td>
+  </tr>
+  <tr>
+    <td align="center"><img alt="Terminal theme, dark" src="docs/themes/terminal-dark.png" width="440"><br>Terminal, dark</td>
+    <td align="center"><img alt="Graphite theme, light" src="docs/themes/graphite-light.png" width="440"><br>Graphite, light</td>
+  </tr>
+  <tr>
+    <td align="center"><img alt="Pop theme, light" src="docs/themes/pop-light.png" width="440"><br>Pop, light</td>
+    <td></td>
+  </tr>
+</table>
 
 ## Safety
 
