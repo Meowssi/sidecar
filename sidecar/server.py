@@ -34,7 +34,7 @@ MAX_BODY = 64 * 1024
 TOKEN_HEADER = "X-Sidecar-Token"
 
 # Explicit allowlist for dashboard actions. Browsing only returns a path for confirmation.
-ACTIONS = ("project", "browse", "setup/key", "forget", "provider", "cap", "parallel",
+ACTIONS = ("project", "browse", "setup/key", "forget", "provider", "cap", "key_cap", "parallel",
            "start", "pause", "quit", "stop_job", "continue", "retry")
 
 
@@ -247,31 +247,37 @@ class App:
             if name in ("setup/key", "forget"):
                 provider = body.get("provider", "claude")
                 vault = self.vault.for_provider(provider)
+                key_name = "OpenAI" if W.key_slot(provider) == "codex" else "Anthropic"
             if name == "setup/key":
                 if not isinstance(body.get("key"), str):
                     raise ValueError("paste the whole key, with no spaces")
                 key = body["key"].strip()
                 if not key or len(key) > 500 or any(c.isspace() for c in key):
                     raise ValueError("paste the whole key, with no spaces")
-                if (provider == "codex" and key.startswith("sk-ant-")) or (
+                if (W.key_slot(provider) == "codex" and key.startswith("sk-ant-")) or (
                         provider == "claude" and key.startswith("sk-") and not key.startswith("sk-ant-")):
                     raise ValueError("This looks like a key for the other provider. Check the selected provider.")
                 first = not w.has_key()
                 vault.set(key)
                 w.set_key(key, provider)
-                if first and w.state["provider"] is None and provider != w.default_provider:
+                if first and w.state["provider"] is None and W.key_slot(provider) != W.key_slot(w.default_provider):
                     w.set_provider(provider)
-                w.log(f"{provider.capitalize()} API key saved.")
-                return {"ok": True, "message": f"{provider.capitalize()} key saved."}
+                w.log(f"{key_name} API key saved.")
+                return {"ok": True, "message": f"{key_name} key saved."}
             if name == "forget":
-                if any(r.job.provider == provider for r in w.running.values()):
-                    raise ValueError(f"stop the running {provider} jobs first")
+                if any(W.key_slot(r.job.provider) == W.key_slot(provider) for r in w.running.values()):
+                    raise ValueError(f"stop the jobs using the {key_name} key first")
                 vault.delete()
                 w.set_key(None, provider)
                 if not w.has_key():
                     w.started = False
-                w.log(f"{provider.capitalize()} API key forgotten.")
+                w.log(f"{key_name} API key forgotten.")
                 return {"ok": True}
+            if name == "key_cap":
+                if "cap" not in body:
+                    raise ValueError("specify a key cap or null to remove it")
+                w.set_key_cap(body.get("provider"), body["cap"])
+                return {"ok": True, "message": "Key cap removed." if body["cap"] is None else "Key cap saved."}
             if name == "cap":
                 try:
                     cap = float(body.get("cap"))

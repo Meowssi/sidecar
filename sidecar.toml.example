@@ -1,13 +1,16 @@
 # Copy this file to sidecar.toml in your project folder and change what you need.
 # Every setting is optional. Unknown settings stop Sidecar from starting.
 # Settings on the page can override this for jobs without a provider or model.
-default_provider = "claude"  # claude or codex
+default_provider = "claude"  # claude, codex or openai
+openai_model = "gpt-5.4-mini"  # direct Responses API, or gpt-5.4
+openai_effort = "medium"  # low, medium, high, xhigh
 codex_model = "gpt-5.4-mini"  # or gpt-5.3-codex
 codex_effort = "medium"  # low, medium, high, xhigh
 
 # Shell commands jobs may run without asking. `*` matches any text; a trailing " *" also
 # matches the bare command. Claude enforces these tool rules. For Codex this list
 # is an instruction in the brief. Its permission profile controls filesystem access.
+# Direct OpenAI requests never execute commands. List files in each job instead.
 allowed_commands = [
     "python -m pytest *",
     "npm test *",

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sidecar-runner"
 version = "0.1.0"
-description = "Runs coding jobs in the background on your own API key, under one spend cap, from a local page."
+description = "Run Claude Code, Codex CLI and OpenAI API jobs from a local page with project and per-key spend caps."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
