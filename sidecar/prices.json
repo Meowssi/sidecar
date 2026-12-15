@@ -1,0 +1,21 @@
+{
+  "date": "2026-11-03",
+  "source": "Anthropic API list prices as bundled with the Claude Code program 2.1.345 ('Current Models', cached 2026-11-03), copied 2026-12-15. Check the current price page before trusting these.",
+  "note": "US dollars per million tokens. Haiku 5.5 is tiered and is listed at its higher tier so a count is never under the bill. Aliases point at the dearest model of each family.",
+  "models": {
+    "claude-opus-5-5":   {"input": 4.0,  "output": 20.0, "cache_read": 0.20, "cache_write_5m": 5.0,   "cache_write_1h": 8.0},
+    "claude-opus-5":     {"input": 5.0,  "output": 25.0, "cache_read": 0.50, "cache_write_5m": 6.25,  "cache_write_1h": 10.0},
+    "claude-sonnet-5-5": {"input": 2.0,  "output": 10.0, "cache_read": 0.10, "cache_write_5m": 2.5,   "cache_write_1h": 4.0},
+    "claude-haiku-5-5":  {"input": 0.50, "output": 2.50, "cache_read": 0.05, "cache_write_5m": 0.625, "cache_write_1h": 1.0},
+    "claude-fable-5-2":  {"input": 8.0,  "output": 40.0, "cache_read": 0.20, "cache_write_5m": 10.0,  "cache_write_1h": 16.0},
+    "claude-fable-5-1":  {"input": 10.0, "output": 50.0, "cache_read": 0.25, "cache_write_5m": 12.5,  "cache_write_1h": 20.0},
+    "claude-fable-5":    {"input": 10.0, "output": 50.0, "cache_read": 1.00, "cache_write_5m": 12.5,  "cache_write_1h": 20.0}
+  },
+  "aliases": {
+    "opus": "claude-opus-5",
+    "sonnet": "claude-sonnet-5-5",
+    "haiku": "claude-haiku-5-5",
+    "fable": "claude-fable-5"
+  },
+  "worst_case": {"input": 10.0, "output": 50.0, "cache_read": 1.00, "cache_write_5m": 12.5, "cache_write_1h": 20.0}
+}

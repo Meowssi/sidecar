@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sidecar-runner"
+version = "0.1.0"
+description = "Runs coding jobs in the background on your own API key, under one spend cap, from a local page."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+keywords = ["claude-code", "agents", "job-queue", "spend-cap", "local", "anthropic-api"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+]
+dependencies = ["keyring>=24"]
+
+# TODO: fill in the repository URL before publishing.
+[project.urls]
+Homepage = "https://github.com/Meowssi/sidecar"
+Issues = "https://github.com/Meowssi/sidecar/issues"
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+sidecar = "sidecar.core:main"
+
+[tool.setuptools]
+packages = ["sidecar"]
+
+[tool.setuptools.package-data]
+sidecar = ["*.md", "*.json", "page.html"]

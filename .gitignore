@@ -1,0 +1,22 @@
+# Sidecar's own folder: state, logs, reports, ledger
+.sidecar/
+state.json
+ledger.csv
+*.log
+logs/
+
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+
+# Secrets and local settings
+.env
+.env.*
+*.key
+sidecar.toml

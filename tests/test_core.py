@@ -1,0 +1,460 @@
+"""Tests for sidecar/core.py. No network, no real key, no real keyring entry: a fake program
+(sidecar/fake_claude.py) stands in for the Claude Code program, and keys live in memory."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import textwrap
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from sidecar import core  # noqa: E402
+
+FAKE = [sys.executable, str(ROOT / "sidecar" / "fake_claude.py")]
+KEY = "sk-ant-api03-TESTKEY-0123456789abcdefXYZ"
+
+
+class FakeKeyring:
+    """In-memory stand-in for the keyring module. Never touches the system keyring."""
+
+    def __init__(self):
+        self.store: dict[tuple[str, str], str] = {}
+
+    def get_password(self, service, user):
+        return self.store.get((service, user))
+
+    def set_password(self, service, user, value):
+        self.store[(service, user)] = value
+
+    def delete_password(self, service, user):
+        del self.store[(service, user)]
+
+
+def job_text(title="Job", model="sonnet", effort="medium", lane="main", body="Do it.", extra=""):
+    return f"---\nmodel: {model}\neffort: {effort}\nlane: {lane}\ntitle: {title}\n{extra}---\n{body}\n"
+
+
+def make(tmp_path, **kw):
+    kw.setdefault("cap", 190)
+    kw.setdefault("cfg", core.Config())
+    return core.Sidecar(root=tmp_path / core.STATE_DIR_NAME, repo=tmp_path, claude_cmd=FAKE, api_key=KEY, **kw)
+
+
+def drop(w, job_id, text):
+    (w.dirs["queue"] / f"{job_id}.md").write_text(text, encoding="utf-8")
+
+
+def run_until_idle(w, limit=30.0):
+    end = time.time() + limit
+    while time.time() < end:
+        w.tick()
+        if not w.running and not list(w.dirs["queue"].glob("*.md")):
+            return
+        time.sleep(0.05)
+    raise AssertionError("sidecar did not go idle")
+
+
+def wait_for(cond, w, limit=20.0):
+    end = time.time() + limit
+    while time.time() < end:
+        w.tick()
+        if cond():
+            return
+        time.sleep(0.05)
+    raise AssertionError("condition not met")
+
+
+# One fake step on Sonnet: 1000 in x $2 + 50 out x $10 + 200 cache read x $0.10, per million.
+def sonnet_steps(n):
+    return (sum(1000 + i for i in range(n)) * 2.0 + 50 * n * 10.0 + 200 * n * 0.10) / 1_000_000
+
+
+# ---------- basics ----------
+
+
+def test_defaults():
+    assert core.DEFAULT_PORT == 7840
+    assert core.STATE_DIR_NAME == ".sidecar"
+    assert core.KEYRING_SERVICE == "sidecar"
+
+
+def test_parse_job_reads_front_matter_and_fills_defaults():
+    job = core.parse_job(job_text(title="Fix the form", model="opus", extra="timeout_min: 15\n"))
+    assert (job.model, job.effort, job.lane, job.title, job.timeout_min) == ("opus", "medium", "main", "Fix the form", 15)
+    job = core.parse_job("---\ntitle: Short\n---\nDo it.\n")
+    assert job.model == "sonnet" and job.effort == "medium" and job.lane == "main"
+
+
+@pytest.mark.parametrize("text", [job_text(model="gpt"), job_text(effort="extreme"), "no front matter", job_text(body=""), job_text(extra="timeout_min: nan\n")])
+def test_parse_job_rejects_bad_files(text):
+    with pytest.raises(core.JobError):
+        core.parse_job(text)
+
+
+def test_bad_job_file_goes_to_failed(tmp_path):
+    w = make(tmp_path)
+    drop(w, "bad", "not a job")
+    w.tick()
+    assert (w.dirs["failed"] / "bad.md").exists()
+
+
+def test_readme_for_claude_is_written(tmp_path):
+    w = make(tmp_path)
+    text = (w.root / "README-for-claude.md").read_text(encoding="utf-8")
+    assert ".sidecar/queue/" in text and "spend cap" in text
+
+
+# ---------- cost: measured from every token kind ----------
+
+
+def test_cost_counts_every_token_kind_including_cache():
+    """One reply with fresh input, output, cache reads and a 5-minute cache write."""
+    usage = {
+        "input_tokens": 2,
+        "output_tokens": 300,
+        "cache_read_input_tokens": 12000,
+        "cache_creation_input_tokens": 53166,
+        "cache_creation": {"ephemeral_5m_input_tokens": 53166, "ephemeral_1h_input_tokens": 0},
+    }
+    st = core.StreamState()
+    st.feed({"type": "assistant", "message": {"id": "msg_test_1", "model": "claude-sonnet-5-5", "content": [], "usage": usage}}, 0.0)
+    want = (2 * 2.0 + 300 * 10.0 + 12000 * 0.10 + 53166 * 2.5) / 1_000_000
+    cost, priced = st.counted_cost()
+    assert priced and cost == pytest.approx(want)
+    t = st.tokens()
+    assert t["in"] == 2 + 12000 + 53166 and t["out"] == 300
+
+
+def test_unsplit_cache_write_counts_at_the_dearer_one_hour_rate():
+    t = core.usage_tokens({"input_tokens": 2, "cache_creation_input_tokens": 1000})
+    assert t["cache_write_1h"] == 1000 and t["cache_write_5m"] == 0
+    assert core.price_tokens("claude-sonnet-5-5", t) == pytest.approx((2 * 2.0 + 1000 * 4.0) / 1_000_000)
+
+
+def test_same_message_counted_once():
+    st = core.StreamState()
+    msg = {"id": "msg_test_2", "model": "claude-sonnet-5-5", "content": [], "usage": {"input_tokens": 10, "output_tokens": 5}}
+    st.feed({"type": "assistant", "message": msg}, 0.0)
+    st.feed({"type": "assistant", "message": msg}, 0.1)
+    assert st.tokens()["input"] == 10 and st.tokens()["output"] == 5
+
+
+def test_result_model_usage_is_used_when_it_holds_more():
+    st = core.StreamState()
+    st.feed({"type": "assistant", "message": {"id": "msg_test_3", "model": "claude-sonnet-5-5", "content": [], "usage": {"input_tokens": 100, "output_tokens": 10}}}, 0.0)
+    st.feed({"type": "result", "modelUsage": {"claude-sonnet-5-5": {"inputTokens": 100, "outputTokens": 400, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}}}, 1.0)
+    cost, priced = st.job_cost()
+    assert priced and cost == pytest.approx((100 * 2.0 + 400 * 10.0) / 1_000_000)
+
+
+def test_unknown_model_is_charged_at_the_worst_case_price():
+    assert core.price_key("claude-mystery-9") is None
+    assert core.price_tokens("claude-mystery-9", {k: 1000 for k in core.TOKEN_KEYS}) is None
+    st = core.StreamState()
+    st.feed({"type": "assistant", "message": {"id": "msg_test_4", "model": "claude-mystery-9", "content": [], "usage": {"input_tokens": 10, "output_tokens": 5}}}, 0.0)
+    cost, priced = st.counted_cost()
+    wc = dict(zip(core.TOKEN_KEYS, core.WORST_CASE))
+    assert priced is False
+    assert cost == pytest.approx((10 * wc["input"] + 5 * wc["output"]) / 1_000_000)
+    assert cost > 0
+    assert st.agent_rows()[0]["cost"] is None  # the page says "price unknown"
+
+
+def test_aliases_price_at_the_dearest_model_of_their_family():
+    t = {k: 1_000_000 for k in core.TOKEN_KEYS}
+    for alias, full in (("opus", "claude-opus-5"), ("sonnet", "claude-sonnet-5-5"), ("haiku", "claude-haiku-5-5")):
+        assert core.price_tokens(alias, t) == pytest.approx(core.price_tokens(full, t))
+
+
+def test_finished_job_is_charged_from_tokens_not_its_reported_dollars(tmp_path):
+    w = make(tmp_path)
+    drop(w, "j1", job_text(body="FAKE cost=0.42\nWrite the thing."))
+    run_until_idle(w)
+    assert (w.dirs["done"] / "j1.md").exists()
+    assert w.spent == pytest.approx(sonnet_steps(3))
+    assert core.ledger_total(w.ledger) == pytest.approx(sonnet_steps(3), abs=1e-4)
+    state = json.loads((w.root / "state.json").read_text(encoding="utf-8"))
+    assert state["spent"] == pytest.approx(sonnet_steps(3))
+
+
+# ---------- the cap ----------
+
+
+def test_no_cap_means_nothing_starts(tmp_path):
+    w = make(tmp_path, cap=None)
+    drop(w, "j", job_text())
+    w.tick()
+    assert not w.running and "cap" in w.blocked_reason().lower()
+
+
+def test_cap_stops_new_jobs(tmp_path):
+    w = make(tmp_path, cap=190)
+    w.state["spent"] = 190.0
+    drop(w, "j", job_text())
+    w.tick()
+    assert not w.running and w.cap_reached
+    assert (w.dirs["queue"] / "j.md").exists()
+
+
+def test_under_one_dollar_of_room_starts_nothing(tmp_path):
+    w = make(tmp_path, cap=190)
+    w.state["spent"] = 189.5
+    drop(w, "j", job_text())
+    w.tick()
+    assert not w.running and w.cap_reached
+
+
+def test_cap_counts_live_cost_and_stops_a_running_job(tmp_path):
+    """Spent $18.90 of a $20 cap; each step costs about $0.50 (100k tokens on Opus). The third step
+    passes the cap while the job runs, so Sidecar stops it and charges what it used."""
+    w = make(tmp_path, cap=20)
+    w.state["spent"] = 18.9
+    drop(w, "big", job_text(model="opus", body="FAKE tokens=100000 steps=6 sleep=6\nx"))
+    w.tick()
+    assert "big" in w.running
+    end = time.time() + 25
+    while time.time() < end and (w.running or list(w.dirs["queue"].glob("*.md"))):
+        w.tick()
+        time.sleep(0.05)
+    meta = core.split_report((w.dirs["failed"] / "big.md").read_text(encoding="utf-8"))[0]
+    assert meta["result"] == "cap_lowered"
+    assert core.SESSION_RE.match(meta["session_id"])
+    assert 20.0 <= w.spent < 20.0 + 0.6  # at most one step past the cap
+    assert w.cap_reached
+
+
+def test_build_command_passes_room_as_safety_stop_and_never_the_key():
+    job = core.parse_job(job_text(model="opus", effort="high"))
+    cmd = core.build_command(["claude"], job, room=5.0)
+    assert cmd[0] == "claude" and "-p" in cmd
+    assert cmd[cmd.index("--output-format") + 1] == "stream-json"
+    assert cmd[cmd.index("--model") + 1] == "opus"
+    assert cmd[cmd.index("--max-budget-usd") + 1] == "5.00"
+    assert "Bash(git push *)" in cmd and "Bash(git commit *)" in cmd
+    assert KEY not in " ".join(cmd)
+
+
+# ---------- the key ----------
+
+
+def test_child_env_has_key_and_drops_competing_credentials(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "tok")
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    env = core.child_env(KEY)
+    assert env["ANTHROPIC_API_KEY"] == KEY
+    assert "ANTHROPIC_AUTH_TOKEN" not in env and "CLAUDE_CODE_USE_BEDROCK" not in env
+    assert env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "1"
+
+
+def test_key_never_written_or_printed(tmp_path, capsys):
+    w = make(tmp_path)
+    drop(w, "leak", job_text(body="FAKE echo_key=1\nShow the key."))
+    drop(w, "leakfail", job_text(body="FAKE echo_key=1 fail=1\nShow the key."))
+    run_until_idle(w)
+    w.log(f"a log line that names {KEY}")
+    print(json.dumps(w.page_state()))
+    out = capsys.readouterr()
+    assert KEY not in out.out and KEY not in out.err
+    for f in w.root.rglob("*"):
+        if f.is_file():
+            assert KEY not in f.read_text(encoding="utf-8", errors="replace"), f
+    assert core.REDACTED in (w.dirs["done"] / "leak.md").read_text(encoding="utf-8")  # the child got it
+
+
+def test_redact():
+    assert core.redact(f"a {KEY} b", KEY) == f"a {core.REDACTED} b"
+    assert core.redact("plain", KEY) == "plain"
+
+
+def test_key_vault_uses_the_given_backend_only():
+    kr = FakeKeyring()
+    v = core.KeyVault(service="sidecar-test", backend=kr)
+    assert v.get() is None
+    v.set("dummy-value-123")
+    assert v.get() == "dummy-value-123"
+    assert ("sidecar-test", core.KEYRING_USER) in kr.store
+    assert v.delete() is True and v.get() is None and v.delete() is False
+
+
+# ---------- restart ----------
+
+
+def test_restart_recovers_a_running_job_and_keeps_its_session(tmp_path):
+    """Sidecar dies mid-job: the next start moves the job to failed/ as interrupted, charges the
+    tokens its log shows and keeps the session id for Continue."""
+    w = make(tmp_path)
+    drop(w, "j", job_text(body="FAKE steps=4 sleep=20\nx"))
+    wait_for(lambda: "j" in w.running and w.running["j"].live.msgs, w)
+    run = w.running["j"]
+    sid = run.live.session_id
+    side = json.loads((w.dirs["running"] / "j.run.json").read_text(encoding="utf-8"))
+    assert "brief" in side
+    run.killed = True
+    w._kill_run(run)
+    run.thread.join(15)
+    assert (w.dirs["running"] / "j.md").exists()
+    w2 = make(tmp_path, cap=None)
+    meta = core.split_report((w2.dirs["failed"] / "j.md").read_text(encoding="utf-8"))[0]
+    assert meta["result"] == "interrupted" and meta["session_id"] == sid
+    assert "counted from tokens" in meta["cost_usd"]
+    assert w2.spent == pytest.approx(sonnet_steps(1))
+    assert not list(w2.dirs["running"].iterdir())
+    w2.continue_job("j")
+    assert core.parse_job((w2.dirs["queue"] / "j.md").read_text(encoding="utf-8"), "j").resume == sid
+
+
+def test_bad_state_file_falls_back_to_defaults(tmp_path):
+    root = tmp_path / core.STATE_DIR_NAME
+    root.mkdir()
+    (root / "state.json").write_text('{"spent": NaN, "cap": -4}', encoding="utf-8")
+    w = make(tmp_path, cap=None)
+    assert w.state["cap"] is None and w.state["spent"] == 0.0 and w.headroom() == 0.0
+
+
+# ---------- jobs at once ----------
+
+
+def _peak_running(w, n_jobs, limit=40.0):
+    peak, end = 0, time.time() + limit
+    while time.time() < end:
+        w.tick()
+        peak = max(peak, len(w.running))
+        if not w.running and not list(w.dirs["queue"].glob("*.md")):
+            return peak
+        time.sleep(0.05)
+    raise AssertionError("sidecar did not go idle")
+
+
+def test_jobs_at_once_defaults_to_three_and_one_runs_serially(tmp_path):
+    w = make(tmp_path, cfg=core.Config(lanes={"main": 8}))
+    assert w.state["parallel"] == core.DEFAULT_PARALLEL == 3
+    w.set_parallel(1)
+    for i in range(3):
+        drop(w, f"s{i}", job_text(body="FAKE steps=2 sleep=1\nx"))
+    assert _peak_running(w, 3) == 1
+    assert len(list(w.dirs["done"].glob("s*.md"))) == 3
+
+
+def test_jobs_at_once_three_runs_three_together_across_lanes(tmp_path):
+    """Total cap across lanes: two lanes of 8 still run at most 3; a lane limit still holds on top."""
+    w = make(tmp_path, cfg=core.Config(lanes={"main": 8, "side": 8}))
+    for i in range(5):
+        drop(w, f"p{i}", job_text(lane="main" if i % 2 else "side", body="FAKE steps=2 sleep=2\nx"))
+    assert _peak_running(w, 5) == 3
+    assert len(list(w.dirs["done"].glob("p*.md"))) == 5
+    w2 = make(tmp_path / "lanes", cfg=core.Config(lanes={"main": 2}))
+    for i in range(3):
+        drop(w2, f"q{i}", job_text(body="FAKE steps=2 sleep=2\nx"))
+    assert _peak_running(w2, 3) == 2  # lane limit 2 under jobs at once 3
+
+
+def test_each_start_rechecks_room_against_running_jobs(tmp_path):
+    """$2.50 of room, jobs at once 3: one job runs up its cost, so a second start sees less room."""
+    w = make(tmp_path, cap=20)
+    w.state["spent"] = 17.5
+    drop(w, "a", job_text(model="opus", body="FAKE tokens=100000 steps=6 sleep=12\nx"))
+    wait_for(lambda: "a" in w.running and w.live_cost() >= 1.6, w)
+    drop(w, "b", job_text(body="x"))
+    w.tick()
+    try:
+        assert "b" not in w.running and w.waiting_room
+    finally:
+        w.kill_all()
+
+
+@pytest.mark.parametrize("bad", [0, 11, -1, 2.5, "3", None, True])
+def test_jobs_at_once_rejects_bad_values(tmp_path, bad):
+    w = make(tmp_path)
+    with pytest.raises(ValueError):
+        w.set_parallel(bad)
+    assert w.state["parallel"] == 3
+
+
+def test_jobs_at_once_survives_restart_and_bad_saved_values(tmp_path):
+    w = make(tmp_path)
+    w.set_parallel(7)
+    assert json.loads((w.root / "state.json").read_text(encoding="utf-8"))["parallel"] == 7
+    w2 = make(tmp_path, cap=None)
+    assert w2.state["parallel"] == 7 and w2.page_state()["parallel"] == 7
+    (w2.root / "state.json").write_text('{"parallel": 99}', encoding="utf-8")
+    assert make(tmp_path, cap=None).state["parallel"] == 3
+
+
+# ---------- README-for-claude and the "Get set up" message ----------
+
+
+def test_readme_for_claude_explains_format_folders_and_start(tmp_path):
+    make(tmp_path)
+    text = (tmp_path / core.STATE_DIR_NAME / "README-for-claude.md").read_text(encoding="utf-8")
+    for must in ("only after the owner clicks Start", ".sidecar/queue/", ".sidecar/done/", ".sidecar/failed/", "title", "timeout_min", "outputs"):
+        assert must in text, must
+
+
+def test_setup_prompt_has_absolute_paths_and_the_rules(tmp_path):
+    root = tmp_path / core.STATE_DIR_NAME
+    text = core.setup_prompt(tmp_path, root, "http://127.0.0.1:7840")
+    for must in ("http://127.0.0.1:7840", str(root / "queue"), str(root / "README-for-claude.md"), str(root / "done"), str(root / "failed")):
+        assert must in text, must
+    assert "only after I click Start" in text and "spend cap" in text and "anything else in .sidecar" in text
+    assert len(text.replace(str(tmp_path), "")) < 600  # short apart from the paths
+
+
+# ---------- config ----------
+
+
+def test_config_example_loads(tmp_path):
+    example = ROOT / "sidecar.toml.example"
+    (tmp_path / "sidecar.toml").write_text(example.read_text(encoding="utf-8"), encoding="utf-8")
+    cfg = core.load_config(tmp_path)
+    assert cfg.lanes and cfg.default_model in core.MODELS
+
+
+def test_config_rejects_unknown_settings(tmp_path):
+    (tmp_path / "sidecar.toml").write_text('surprise = 1\n', encoding="utf-8")
+    with pytest.raises(core.ConfigError):
+        core.load_config(tmp_path)
+
+
+# ---------- command line ----------
+
+
+def test_dry_run_runs_and_exits():
+    r = subprocess.run([sys.executable, "-m", "sidecar", "--dry-run"], cwd=ROOT, capture_output=True, text=True, timeout=90)
+    assert r.returncode == 0, r.stderr
+    assert "Spent" in r.stdout
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object")
+def test_children_die_when_sidecar_process_dies():
+    import ctypes
+
+    code = textwrap.dedent(
+        f"""
+        import os, subprocess, sys
+        sys.path.insert(0, {str(ROOT)!r})
+        from sidecar import core
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        job = core.WinJob.for_process(p)
+        print(p.pid, flush=True)
+        os._exit(0)
+        """
+    )
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    pid = int(r.stdout.strip())
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = ctypes.c_void_p
+    h = k32.OpenProcess(0x00100000, False, pid)
+    if h:
+        try:
+            assert k32.WaitForSingleObject(ctypes.c_void_p(h), 10000) == 0
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(h))
+    assert os.name == "nt"

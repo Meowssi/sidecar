@@ -1,0 +1,2388 @@
+"""Sidecar: spend your own API key on queued headless jobs in one project folder.
+
+Sidecar runs the Claude Code program (`claude -p --output-format stream-json --verbose ...`)
+once per job file in <project>/.sidecar/queue/<id>.md (format: job_template.md), with the
+key only in that child's environment. It reads the events live into a step list and a
+redacted per-job log (.sidecar/logs/<id>.jsonl), writes the report to .sidecar/done/ or
+.sidecar/failed/, and keeps the spend in .sidecar/state.json and .sidecar/ledger.csv.
+The web page (server.py, page.html) is the normal way to run it. See README.md.
+
+Cost is measured only: tokens from the stream times the dated rates in prices.json.
+The key lives only in the system keyring (`keyring` package, service "sidecar").
+Sidecar never writes it to a file, prints or logs it, and redacts it from every child
+output before anything is kept. Project rules come from <project>/sidecar.toml.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+# Product name in one place, so a rename touches only these lines (the page shows APP_NAME too).
+APP_NAME = "Sidecar"
+APP_SLUG = "sidecar"
+STATE_DIR_NAME = f".{APP_SLUG}"
+CONFIG_NAME = f"{APP_SLUG}.toml"  # optional project rules file
+DEFAULT_PORT = 7840
+
+MODELS = ("opus", "sonnet", "haiku", "fable")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+DEFAULT_LANES = {"main": 2}  # sidecar.toml [lanes] replaces this
+DEFAULT_PARALLEL = 3  # "jobs at once": total running jobs across all lanes (saved in state.json)
+MAX_PARALLEL = 10
+LANE_LIMITS = dict(DEFAULT_LANES)  # the lanes of the loaded sidecar.toml (set by load_config users)
+DEFAULT_TIMEOUT_MIN = 60.0
+MAX_TIMEOUT_MIN = 240.0
+MIN_JOB_BUDGET = 1.0  # below this much room under the cap no job starts
+AUTO_IDLE_S = 120
+KILL_WAIT_S = 30  # every wait after a kill has this timeout
+MAX_OUTPUT_BYTES = 8 * 1024 * 1024  # tail of a child's stdout/stderr that is kept
+MAX_LOG_LINE = 200_000  # one stream event kept in the job log, after redaction
+STEPS_KEPT = 40  # plain-words steps kept in memory per running job
+SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,120}$")
+REDACTED = "[REDACTED]"
+# dontAsk: only tools pre-approved by ALLOWED_TOOLS run, everything else is denied without a
+# prompt (code.claude.com/docs/en/permission-modes). With CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 the
+# CLI forces the mode to default; with --permission-prompts none that denies the same calls.
+DEFAULT_PERMISSION_MODE = "dontAsk"
+KEYRING_SERVICE = "sidecar"  # tests use their own service name and an in-memory keyring
+KEYRING_USER = "anthropic_api_key"
+FORGET_KEY_CMD = "sidecar --forget-key"
+
+# Credentials that outrank ANTHROPIC_API_KEY in Claude Code's auth order; dropped
+# from the child so the job is billed to the key and nothing else.
+COMPETING_ENV = (
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+)
+
+# Rule syntax (code.claude.com/docs/en/permissions): `*` matches any text and a trailing ` *`
+# also matches the bare command; PowerShell rules have the same shape. Edit paths: `/x` is
+# anchored to the working folder (the project folder), `x/**` and a bare file name match at any
+# depth. `Edit(...)` covers Write and NotebookEdit too. Deny rules win over allow rules.
+# Bash and PowerShell rules are NOT a security boundary (the docs say so): they stop honest
+# mistakes and casual tricks, not a job set on getting round them. Sidecar is not a sandbox.
+_SHELL_DENIED = ("git commit *", "git push *")
+# Files a job must never change, whatever sidecar.toml says: git, Claude settings, every
+# CLAUDE.md, MCP config (it would start a program in the next job) and the rules file itself.
+_EDIT_DENIED = (
+    ".git/**",
+    ".claude/**",
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "AGENTS.md",
+    ".mcp.json",
+    "/" + CONFIG_NAME,
+)
+# Sidecar's own folder. A job may not touch any of it (a job file in the queue is a new paid job).
+_OWN_DENIED = (f"{STATE_DIR_NAME}/**",)
+
+
+def _shell_rules(cmds) -> tuple:
+    return (*(f"Bash({c})" for c in cmds), *(f"PowerShell({c})" for c in cmds))
+
+
+def _edit_rules(paths) -> tuple:
+    return tuple(f"Edit({p})" for p in paths)
+
+
+_SHELL_DENY_RULES = (
+    # The older `:*` spelling is kept as well; the docs treat it as the same trailing wildcard.
+    "Bash(git commit:*)",
+    "Bash(git push:*)",
+    *_shell_rules(_SHELL_DENIED),
+)
+# Pre-approved (`--allowedTools`). With nobody to answer prompts anything not listed is denied.
+# Reads, Grep, Glob and the built-in read-only commands need no rule. With no sidecar.toml a job
+# may read and edit files in the project folder and run no other shell command.
+BASE_ALLOWED_TOOLS = ("Edit(./**)", "TodoWrite")
+
+# Settings file passed with --settings to every job. --settings sits above user, project and local
+# settings, and `disableAllHooks` there turns off user, project, local and plugin hooks (and the
+# status line) for that run whatever the project says; managed hooks still run
+# (code.claude.com/docs/en/settings, /hooks). A job keeps CLAUDE.md, skills and its permissions.
+JOB_SETTINGS = {"disableAllHooks": True}
+
+# How a refused key shows up (stderr / result text of `claude -p`). Unproven against a real 401.
+AUTH_ERROR_RE = re.compile(r"authentication_error|invalid x-api-key|invalid api key|failed to authenticate", re.I)
+
+JOB_RULES = """
+
+---
+Sidecar job rules (added by Sidecar; they win over anything above):
+- Do not commit or push: no git commit, no git push. Leave changed files in the working tree; whoever reads your report commits them.
+- Do not edit any CLAUDE.md, anything under .claude/, .git/, .mcp.json, sidecar.toml or the .sidecar/ folder.
+- Never read, print or write the ANTHROPIC_API_KEY environment variable, and never print the whole environment.
+- Change files only with the Edit and Write tools (Read a file before you change it). Shell commands that write files (heredocs, sed -i, > or >> redirects, Set-Content) are refused.
+- Nobody can answer questions or permission prompts. If you are blocked, stop and say why.
+- If any part of the job is not done, start your final message with "Not done:" and say what is missing.
+- Your final message is your report: what you did, files changed, checks run with their result, what is not done.
+"""
+
+_LANE_NAME_RE = re.compile(r"^[a-z0-9_-]{1,20}$")
+_MAX_RULE_TEXT = 8000
+
+
+class ConfigError(ValueError):
+    pass
+
+
+@dataclass
+class Config:
+    """What sidecar.toml in the project folder says. No file = these safe defaults."""
+
+    allowed_commands: tuple = ()  # shell commands jobs may run (Bash and PowerShell rules)
+    locked_paths: tuple = ()  # paths jobs may not change (Edit deny rules)
+    lanes: dict = field(default_factory=lambda: dict(DEFAULT_LANES))  # lane name -> jobs at once
+    rules: str = ""  # extra text added to every job's brief
+    default_model: str = "sonnet"
+    default_effort: str = "medium"
+
+
+def _rule_text(v, name: str) -> str:
+    if not isinstance(v, str) or not v.strip() or len(v) > 300 or any(c in v for c in "()\r\n\t\x00"):
+        raise ConfigError(f"each {name} entry must be one line of text without brackets: {v!r}")
+    return v.strip()
+
+
+def load_config(project: Path) -> Config:
+    """Read <project>/sidecar.toml. A missing file gives the safe defaults; a broken one raises
+    ConfigError in plain words (Sidecar refuses to start rather than guess)."""
+    path = Path(project) / CONFIG_NAME
+    cfg = Config()
+    if not path.exists():
+        return cfg
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        raise ConfigError(f"{CONFIG_NAME} could not be read: {e}") from e
+    known = {"allowed_commands", "locked_paths", "lanes", "rules", "default_model", "default_effort"}
+    extra = set(data) - known
+    if extra:
+        raise ConfigError(f"{CONFIG_NAME} has unknown settings: {', '.join(sorted(extra))}")
+    cmds = data.get("allowed_commands", [])
+    if not isinstance(cmds, list):
+        raise ConfigError("allowed_commands must be a list of commands")
+    cfg.allowed_commands = tuple(_rule_text(c, "allowed_commands") for c in cmds)
+    locked = data.get("locked_paths", [])
+    if not isinstance(locked, list):
+        raise ConfigError("locked_paths must be a list of paths")
+    cfg.locked_paths = tuple(_rule_text(p, "locked_paths") for p in locked)
+    if "lanes" in data:
+        lanes = data["lanes"]
+        if not isinstance(lanes, dict) or not lanes:
+            raise ConfigError("[lanes] must name at least one lane, e.g. main = 2")
+        out = {}
+        for k, v in lanes.items():
+            if not _LANE_NAME_RE.match(str(k)):
+                raise ConfigError(f"lane names use a-z, 0-9, _ and - only: {k!r}")
+            if not isinstance(v, int) or isinstance(v, bool) or not 1 <= v <= 8:
+                raise ConfigError(f"lane {k} must allow 1 to 8 jobs at once")
+            out[str(k)] = v
+        cfg.lanes = out
+    rules = data.get("rules", "")
+    if not isinstance(rules, str) or len(rules) > _MAX_RULE_TEXT:
+        raise ConfigError(f"rules must be text of at most {_MAX_RULE_TEXT} characters")
+    cfg.rules = rules.strip()
+    model = str(data.get("default_model", cfg.default_model)).lower()
+    if model not in MODELS:
+        raise ConfigError(f"default_model must be one of {', '.join(MODELS)}")
+    cfg.default_model = model
+    effort = str(data.get("default_effort", cfg.default_effort)).lower()
+    if effort not in EFFORTS:
+        raise ConfigError(f"default_effort must be one of {', '.join(EFFORTS)}")
+    cfg.default_effort = effort
+    return cfg
+
+
+def allowed_tools(cfg: Config | None = None) -> tuple:
+    cfg = cfg or Config()
+    return (*BASE_ALLOWED_TOOLS, *_shell_rules(cfg.allowed_commands))
+
+
+def disallowed_tools(cfg: Config | None = None) -> tuple:
+    cfg = cfg or Config()
+    return (*_SHELL_DENY_RULES, *_edit_rules(_EDIT_DENIED), *_edit_rules(cfg.locked_paths), *_edit_rules(_OWN_DENIED))
+
+
+def job_rules(cfg: Config | None = None) -> str:
+    """JOB_RULES plus the commands this project allows and its own rules text."""
+    cfg = cfg or Config()
+    lines = []
+    if cfg.allowed_commands:
+        lines.append("- Shell commands you may run (exactly as written; anything else is refused): " + "; ".join(f"`{c}`" for c in cfg.allowed_commands) + ".")
+    else:
+        lines.append("- No shell commands that change anything are allowed in this project; read and edit files only.")
+    if cfg.locked_paths:
+        lines.append("- Locked, do not change: " + ", ".join(f"`{p}`" for p in cfg.locked_paths) + ".")
+    text = JOB_RULES + "\n".join(lines) + "\n"
+    if cfg.rules:
+        text += "\nProject rules (from sidecar.toml):\n" + cfg.rules + "\n"
+    return text
+
+
+def readme_for_claude(cfg: Config | None = None) -> str:
+    """What a Claude session working in this project needs to queue Sidecar jobs itself."""
+    cfg = cfg or Config()
+    lanes = ", ".join(f"`{name}` (up to {n} at once)" for name, n in cfg.lanes.items())
+    template = (HERE / "job_template.md").read_text(encoding="utf-8")
+    return (
+        "# Sidecar job queue (for Claude)\n\n"
+        "Sidecar runs the Claude Code program on the owner's API key, once for each job file in `.sidecar/queue/`.\n"
+        "Written by Sidecar each time it starts; edits here are overwritten.\n\n"
+        "## How to hand over work\n\n"
+        "- Write one job file per job into `.sidecar/queue/<id>.md` (id: lowercase words and dashes), whole, in one step.\n"
+        "- Jobs run only after the owner clicks Start on Sidecar's page; until then they wait in the queue.\n"
+        "- One spend cap, set on the page, covers every job. When it is reached, running jobs stop and nothing new starts.\n"
+        "- Each job starts fresh: put everything it needs in the brief (task, files, the one check that proves it).\n"
+        "- Jobs never commit or push; changed files stay in the working tree for you or the owner to review.\n"
+        "- Do not edit anything else in `.sidecar/`.\n\n"
+        "## Folders\n\n"
+        "- `.sidecar/queue/`: job files waiting to start (you write these).\n"
+        "- `.sidecar/running/`: jobs running now.\n"
+        "- `.sidecar/done/<id>.md`: report of a finished job.\n"
+        "- `.sidecar/failed/<id>.md`: report of a job that stopped, was not done, or had a bad job file (the reason is at the top).\n\n"
+        "## Job file format\n\n"
+        "Front matter between `---` lines, then the brief. `title` is required. "
+        f"`model` ({', '.join(MODELS)}; default `{cfg.default_model}`), "
+        f"`effort` ({', '.join(EFFORTS)}; default `{cfg.default_effort}`), "
+        f"`lane` ({lanes}; default `{next(iter(cfg.lanes))}`), "
+        f"`timeout_min` (default {DEFAULT_TIMEOUT_MIN:g}, at most {MAX_TIMEOUT_MIN:g}) and "
+        "`outputs` (comma-separated project paths the job must change) are optional.\n\n"
+        "```\n" + template.strip() + "\n```\n"
+    )
+
+
+def setup_prompt(repo: Path, root: Path, url: str) -> str:
+    """The text the page's "Get set up" button copies, for the owner to paste into a running Claude
+    session. Absolute paths, so it works whatever folder that session started in."""
+    root = Path(root)
+    return (
+        f"Sidecar is running for this project ({Path(repo)}) at {url}. "
+        f"To delegate, write one job file per job into {root / 'queue'}, following {root / 'README-for-claude.md'}. "
+        "Jobs run only after I click Start and stop at my spend cap. "
+        f"Check {root / 'done'} and {root / 'failed'} for results. "
+        "Don't touch anything else in .sidecar. "
+        "From now on, delegate suitable work there when I ask or when it fits."
+    )
+
+
+def write_readme_for_claude(root: Path, cfg: Config | None = None) -> None:
+    try:
+        atomic_write(Path(root) / "README-for-claude.md", readme_for_claude(cfg))
+    except OSError:
+        pass
+
+
+class JobError(ValueError):
+    pass
+
+
+class KeyVaultError(RuntimeError):
+    pass
+
+
+def _finite_number(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+# ---------------------------------------------------------------- job files
+
+
+@dataclass
+class Job:
+    id: str
+    model: str
+    effort: str
+    lane: str
+    title: str
+    body: str
+    timeout_min: float = DEFAULT_TIMEOUT_MIN
+    resume: str = ""  # Claude session id this job continues (claude --resume)
+    outputs: tuple = ()  # project-relative files the job promises to change (checked at the end)
+
+
+FRONT_KEYS = ("model", "effort", "lane", "title", "timeout_min", "resume", "outputs")
+
+
+def _meta_number(meta: dict, name: str, default):
+    raw = meta.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        v = float(raw)
+    except ValueError as e:
+        raise JobError(f"{name} must be a number") from e
+    if not math.isfinite(v):
+        raise JobError(f"{name} must be a finite number")
+    return v
+
+
+def parse_job(text: str, job_id: str = "", cfg: Config | None = None) -> Job:
+    """Read a job file. Model, effort and lane may be left out: sidecar.toml's defaults (or the
+    first lane) fill them. Unknown front matter keys (an old per-job budget line too) are ignored."""
+    cfg = cfg or Config(lanes=dict(LANE_LIMITS))
+    text = text.replace("\r\n", "\n").lstrip("﻿")
+    if not text.startswith("---\n"):
+        # A writer sometimes drops the opening ---: accept a file whose first line is a known
+        # front matter key, as long as a closing --- follows.
+        first = text.split("\n", 1)[0].partition(":")
+        if first[1] and first[0].strip().lower() in FRONT_KEYS and "\n---" in text:
+            text = "---\n" + text
+        else:
+            raise JobError("no front matter (the very first line must be ---)")
+    end = text.find("\n---", 3)
+    if end < 0:
+        raise JobError("front matter is not closed with ---")
+    meta: dict[str, str] = {}
+    for line in text[4:end].split("\n"):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        k, sep, v = line.partition(":")
+        if not sep:
+            raise JobError(f"bad front matter line: {line!r}")
+        meta[k.strip().lower()] = v.strip().strip("'\"")
+    body = text[end + 4 :].lstrip("-").lstrip("\n")
+    model = (meta.get("model") or cfg.default_model).lower()
+    effort = (meta.get("effort") or cfg.default_effort).lower()
+    lane = (meta.get("lane") or next(iter(cfg.lanes))).lower()
+    title = meta.get("title", "")
+    if model not in MODELS:
+        raise JobError(f"model must be one of {', '.join(MODELS)}")
+    if effort not in EFFORTS:
+        raise JobError(f"effort must be one of {', '.join(EFFORTS)}")
+    if lane not in cfg.lanes:
+        raise JobError(f"lane must be one of {', '.join(cfg.lanes)}")
+    if not title:
+        raise JobError("title is missing")
+    if not body.strip():
+        raise JobError("the brief (body) is empty")
+    timeout = _meta_number(meta, "timeout_min", DEFAULT_TIMEOUT_MIN)
+    if not 0 < timeout <= MAX_TIMEOUT_MIN:
+        raise JobError(f"timeout_min must be above 0 and at most {MAX_TIMEOUT_MIN:g}")
+    outputs = []
+    for p in (x.strip().strip("'\"").replace("\\", "/") for x in meta.get("outputs", "").split(",")):
+        if not p:
+            continue
+        if p.startswith("/") or ":" in p or ".." in p.split("/"):
+            raise JobError(f"outputs must be paths inside the project folder: {p!r}")
+        outputs.append(p)
+    resume = meta.get("resume", "")
+    if resume and not SESSION_RE.match(resume):
+        raise JobError("resume must be a Claude session id (letters, digits, - and _)")
+    return Job(
+        resume=resume,
+        id=job_id,
+        model=model,
+        effort=effort,
+        lane=lane,
+        title=title,
+        body=body,
+        timeout_min=timeout,
+        outputs=tuple(outputs),
+    )
+
+
+# ---------------------------------------------------------------- files
+
+
+def atomic_write(path: Path, text: str) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def move_job(src: Path, dest_dir: Path) -> Path:
+    dest = Path(dest_dir) / Path(src).name
+    os.replace(src, dest)
+    return dest
+
+
+LEDGER_HEADER = ["time", "id", "model", "cost_usd", "duration_s", "result"]
+
+
+def append_ledger(path: Path, job_id: str, model: str, cost: float, duration: float, result: str) -> None:
+    path = Path(path)
+    new = not path.exists()
+    with path.open("a", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(LEDGER_HEADER)
+        w.writerow([datetime.now().isoformat(timespec="seconds"), job_id, model, f"{cost:.4f}", f"{duration:.1f}", result])
+
+
+def read_ledger(path: Path) -> list[dict]:
+    path = Path(path)
+    if not path.exists():
+        return []
+    with path.open(encoding="utf-8", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def ledger_total(path: Path, since: str | None = None) -> float:
+    """Sum of cost_usd; with `since` (an ISO time like the ledger's), only rows from then on."""
+    total = 0.0
+    for row in read_ledger(path):
+        if since and str(row.get("time") or "") < since:
+            continue
+        try:
+            v = float(row["cost_usd"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if math.isfinite(v) and v >= 0:
+            total += v
+    return round(total, 6)
+
+
+def read_tail(path: Path, limit: int = MAX_OUTPUT_BYTES) -> str:
+    """The last `limit` bytes of a file as text. A cut start drops its first, partial line."""
+    path = Path(path)
+    if not path.exists():
+        return ""
+    with path.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - limit))
+        data = f.read()
+    text = data.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    if size > limit:
+        text = "[... earlier output cut ...]\n" + text.partition("\n")[2]
+    return text
+
+
+# ---------------------------------------------------------------- child process
+
+
+def redact(text: str, key: str | None) -> str:
+    if not text:
+        return text or ""
+    if key:
+        text = text.replace(key, REDACTED)
+    return text
+
+
+def child_env(key: str) -> dict:
+    env = {k: v for k, v in os.environ.items() if k not in COMPETING_ENV}
+    env["ANTHROPIC_API_KEY"] = key
+    env["SIDECAR_JOB"] = "1"
+    # Claude Code strips credentials (ANTHROPIC_API_KEY included) from the Bash commands,
+    # hooks and MCP servers it starts; it keeps them for its own API calls.
+    # code.claude.com/docs/en/env-vars, "What the subprocess environment scrub removes".
+    env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
+    return env
+
+
+def build_command(
+    claude_cmd: list[str],
+    job: Job,
+    room: float,
+    permission_mode: str = DEFAULT_PERMISSION_MODE,
+    settings_path: Path | str | None = None,
+    cfg: Config | None = None,
+) -> list[str]:
+    # Flags from `claude --help` (v2.1.337) and code.claude.com/docs/en/headless.
+    # stream-json needs --verbose with -p. The prompt goes on stdin (no Windows command-line
+    # length limit). --allowedTools and --disallowedTools take lists, so they stay last.
+    # --settings <file>: JOB_SETTINGS (hooks off). A file, not inline JSON, so the quotes survive
+    # a claude.cmd shim. --strict-mcp-config with no --mcp-config: no job starts an MCP server
+    # from .mcp.json, ~/.claude.json or a plugin.
+    # --max-budget-usd is the room left under the cap when the job starts: a silent hard stop
+    # inside the program in case Sidecar itself cannot stop it. It is never shown as a budget;
+    # what Sidecar charges is always tokens times prices.json.
+    return [
+        *claude_cmd,
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",  # message_start / message_delta usage for the live cost
+        *(["--resume", job.resume] if job.resume else []),
+        "--model",
+        job.model,
+        "--effort",
+        job.effort,
+        "--permission-mode",
+        permission_mode,
+        "--permission-prompts",
+        "none",
+        "--max-budget-usd",
+        f"{max(room, 0.01):.2f}",
+        *(["--settings", str(settings_path)] if settings_path else []),
+        "--strict-mcp-config",
+        "--allowedTools",
+        *allowed_tools(cfg),
+        "--disallowedTools",
+        *disallowed_tools(cfg),
+    ]
+
+
+def kill_tree(proc: subprocess.Popen) -> None:
+    """Kill proc and its children. Runs even when proc itself has exited."""
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=KILL_WAIT_S)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        import signal
+
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)  # started with start_new_session=True
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+class WinJob:
+    """A Windows Job Object with KILL_ON_JOB_CLOSE: every process in it dies when the job is
+    terminated or its last handle closes, including when Sidecar itself dies."""
+
+    _k32 = None
+
+    def __init__(self, handle):
+        self.handle = handle
+
+    @classmethod
+    def _kernel32(cls):
+        if cls._k32 is None:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+            k32.CreateJobObjectW.restype = ctypes.c_void_p
+            k32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+            k32.SetInformationJobObject.restype = wintypes.BOOL
+            k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            k32.AssignProcessToJobObject.restype = wintypes.BOOL
+            k32.TerminateJobObject.argtypes = [ctypes.c_void_p, wintypes.UINT]
+            k32.TerminateJobObject.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = wintypes.BOOL
+            cls._k32 = (ctypes, wintypes, k32)
+        return cls._k32
+
+    @classmethod
+    def for_process(cls, proc: subprocess.Popen) -> "WinJob":
+        if os.name != "nt":
+            raise OSError("job objects are Windows only")
+        ctypes, wintypes, k32 = cls._kernel32()
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_ulonglong) for n in ("r", "w", "o", "rb", "wb", "ob")]
+
+        class BASIC(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                ("PerJobUserTimeLimit", ctypes.c_longlong),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class EXTENDED(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", BASIC),
+                ("IoInfo", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        h = k32.CreateJobObjectW(None, None)
+        if not h:
+            raise OSError(f"CreateJobObject failed (Windows error {ctypes.get_last_error()})")
+        info = EXTENDED()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = k32.SetInformationJobObject(h, 9, ctypes.byref(info), ctypes.sizeof(info))  # 9 = extended limits
+        if ok:
+            ok = k32.AssignProcessToJobObject(h, int(proc._handle))  # type: ignore[attr-defined]
+        if not ok:
+            err = ctypes.get_last_error()
+            k32.CloseHandle(h)
+            raise OSError(f"job object setup failed (Windows error {err})")
+        return cls(h)
+
+    def terminate(self) -> None:
+        if self.handle:
+            self._kernel32()[2].TerminateJobObject(self.handle, 1)
+
+    def close(self) -> None:
+        if self.handle:
+            h, self.handle = self.handle, None
+            self._kernel32()[2].CloseHandle(h)
+
+
+def parse_result(stdout: str) -> dict | None:
+    """The last `type: result` event (stream-json), else the last JSON object line."""
+    stdout = (stdout or "").strip()
+    if not stdout:
+        return None
+    candidates = [stdout] + [ln for ln in reversed(stdout.splitlines()) if ln.strip().startswith("{")]
+    fallback = None
+    for c in candidates:
+        try:
+            data = json.loads(c)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            if data.get("type") == "result":
+                return data
+            fallback = fallback or data
+    return fallback
+
+
+REPORT_HEADERS = ("Report", "Stderr (last 40 lines)", "Your message", "Brief", "Output so far", "Output (tail)")
+
+
+def split_report(text: str) -> tuple[dict, dict]:
+    """A report's front matter (written by Sidecar) and its sections. Claude's own text can hold
+    '## ' lines, so only Sidecar's section names split it."""
+    meta: dict[str, str] = {}
+    body = text
+    if text.startswith("---\n"):
+        end = text.find("\n---\n", 4)
+        if end != -1:
+            for line in text[4:end].splitlines():
+                k, sep, v = line.partition(": ")
+                if sep:
+                    meta[k.strip()] = v.strip()
+            body = text[end + 5 :]
+    sections: dict[str, str] = {}
+    name, buf, seen = "", [], set()
+    for line in body.split("\n"):
+        h = line[3:].strip() if line.startswith("## ") else None
+        if h in REPORT_HEADERS and h not in seen and name != "Brief":
+            if name:
+                sections[name] = "\n".join(buf).strip()
+            name, buf = h, []
+            seen.add(h)
+        else:
+            buf.append(line)
+    if name:
+        sections[name] = "\n".join(buf).strip()
+    return meta, sections
+
+
+def _short(text, n: int = 160) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def describe_tool(name: str, inp) -> str:
+    """One plain-words line for a tool call."""
+    inp = inp if isinstance(inp, dict) else {}
+    path = inp.get("file_path") or inp.get("notebook_path") or inp.get("path") or ""
+    if name == "Read":
+        return f"Reading {_short(path, 120)}"
+    if name in ("Edit", "MultiEdit"):
+        return f"Editing {_short(path, 120)}"
+    if name == "Write":
+        return f"Writing {_short(path, 120)}"
+    if name == "NotebookEdit":
+        return f"Editing notebook {_short(path, 120)}"
+    if name in ("Bash", "PowerShell"):
+        return f"Running a command: {_short(inp.get('command'), 140)}"
+    if name == "Grep":
+        return f"Searching the code for {_short(inp.get('pattern'), 100)}"
+    if name == "Glob":
+        return f"Looking for files named {_short(inp.get('pattern'), 100)}"
+    if name in ("Task", "Agent"):
+        return f"Starting a helper: {_short(inp.get('description') or inp.get('prompt'), 120)}"
+    if name == "Skill":
+        return f"Reading the skill {_short(inp.get('skill') or inp.get('command'), 80)}"
+    if name == "TodoWrite":
+        return "Updating its to-do list"
+    if name in ("WebFetch", "WebSearch"):
+        return f"Looking something up online: {_short(inp.get('url') or inp.get('query'), 100)}"
+    return f"Using the tool {_short(name, 60)}"
+
+
+# Prices live in prices.json next to this file (dated, with its source): US dollars per million
+# tokens for each of the token kinds the API bills: input, output, cache read, cache write
+# (5-minute) and cache write (1-hour). Cost is always measured: tokens counted from the stream
+# times these rates. A model with no listed price shows its tokens only, and for the cap its
+# tokens are charged at the stated worst-case price, so the cap still stops it.
+TOKEN_KEYS = ("input", "output", "cache_read", "cache_write_5m", "cache_write_1h")
+PRICES_FILE = HERE / "prices.json"
+
+
+def load_prices(path: Path = PRICES_FILE) -> dict:
+    """prices.json -> {"date", "source", "models": {id: tuple of TOKEN_KEYS rates}, "aliases",
+    "worst_case": tuple}. A bad or missing file raises ValueError (Sidecar will not guess prices)."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise ValueError(f"prices.json could not be read: {e}") from e
+
+    def rates(d, name):
+        if not isinstance(d, dict):
+            raise ValueError(f"prices.json: {name} must list {', '.join(TOKEN_KEYS)}")
+        out = []
+        for k in TOKEN_KEYS:
+            v = d.get(k)
+            if not _finite_number(v) or v < 0:
+                raise ValueError(f"prices.json: {name}.{k} must be a number of dollars per million tokens")
+            out.append(float(v))
+        return tuple(out)
+
+    models = data.get("models")
+    if not isinstance(models, dict) or not models:
+        raise ValueError("prices.json: models is missing")
+    out = {
+        "date": str(data.get("date") or ""),
+        "source": str(data.get("source") or ""),
+        "models": {str(k).lower(): rates(v, k) for k, v in models.items()},
+        "aliases": {str(k).lower(): str(v).lower() for k, v in (data.get("aliases") or {}).items()},
+    }
+    if not out["date"]:
+        raise ValueError("prices.json: date is missing")
+    wc = data.get("worst_case")
+    out["worst_case"] = rates(wc, "worst_case") if wc is not None else tuple(max(m[i] for m in out["models"].values()) for i in range(len(TOKEN_KEYS)))
+    return out
+
+
+PRICE_TABLE = load_prices()
+PRICES = PRICE_TABLE["models"]
+ALIAS_PRICES = PRICE_TABLE["aliases"]
+WORST_CASE = PRICE_TABLE["worst_case"]
+PRICES_DATE = PRICE_TABLE["date"]
+
+
+def price_key(model: str) -> str | None:
+    """The PRICES key for a model id (a date suffix and `[1m]` are dropped), or None."""
+    m = re.sub(r"\[.*?\]$", "", str(model or "").strip().lower())
+    m = re.sub(r"-\d{8}$", "", m)
+    m = ALIAS_PRICES.get(m, m)
+    return m if m in PRICES else None
+
+
+def usage_tokens(u: dict) -> dict:
+    """API usage dict -> TOKEN_KEYS counts. An unsplit cache write counts at the 1-hour rate (the dearer one)."""
+    out = dict.fromkeys(TOKEN_KEYS, 0)
+    if not isinstance(u, dict):
+        return out
+
+    def n(v):
+        return int(v) if _finite_number(v) and v > 0 else 0
+
+    out["input"] = n(u.get("input_tokens"))
+    out["output"] = n(u.get("output_tokens"))
+    out["cache_read"] = n(u.get("cache_read_input_tokens"))
+    cc = u.get("cache_creation")
+    total = n(u.get("cache_creation_input_tokens"))
+    if isinstance(cc, dict):
+        out["cache_write_5m"] = n(cc.get("ephemeral_5m_input_tokens"))
+        out["cache_write_1h"] = n(cc.get("ephemeral_1h_input_tokens"))
+    out["cache_write_1h"] += max(0, total - out["cache_write_5m"] - out["cache_write_1h"])
+    return out
+
+
+def model_usage_tokens(mu: dict) -> dict:
+    """A result event's modelUsage entry -> TOKEN_KEYS counts."""
+    out = dict.fromkeys(TOKEN_KEYS, 0)
+
+    def n(v):
+        return int(v) if _finite_number(v) and v > 0 else 0
+
+    out["input"] = n(mu.get("inputTokens"))
+    out["output"] = n(mu.get("outputTokens"))
+    out["cache_read"] = n(mu.get("cacheReadInputTokens"))
+    out["cache_write_5m"] = n(mu.get("cacheCreationEphemeral5mInputTokens"))
+    out["cache_write_1h"] = n(mu.get("cacheCreationEphemeral1hInputTokens"))
+    out["cache_write_1h"] += max(0, n(mu.get("cacheCreationInputTokens")) - out["cache_write_5m"] - out["cache_write_1h"])
+    return out
+
+
+def price_tokens(model: str, t: dict) -> float | None:
+    """Dollars for these token counts at list price, or None when the model has no price."""
+    k = price_key(model)
+    if k is None:
+        return None if any(t.get(x) for x in TOKEN_KEYS) else 0.0
+    p = PRICES[k]
+    return sum(t.get(x, 0) * p[i] for i, x in enumerate(TOKEN_KEYS)) / 1_000_000
+
+
+def cap_price_tokens(model: str, t: dict) -> tuple[float, bool]:
+    """(dollars charged against the cap, model had a price). No price: the worst-case rates."""
+    c = price_tokens(model, t)
+    if c is not None:
+        return c, True
+    return sum(t.get(x, 0) * WORST_CASE[i] for i, x in enumerate(TOKEN_KEYS)) / 1_000_000, False
+
+
+def _add_tokens(a: dict, b: dict) -> dict:
+    return {k: a.get(k, 0) + b.get(k, 0) for k in TOKEN_KEYS}
+
+
+def tokens_in(t: dict) -> int:
+    """Everything the model read: fresh input plus cache reads and writes."""
+    return t.get("input", 0) + t.get("cache_read", 0) + t.get("cache_write_5m", 0) + t.get("cache_write_1h", 0)
+
+
+class StreamState:
+    """What a job's stream-json events say so far. Fed already-redacted events.
+
+    Token counts are kept per agent (main = "", a sub-agent = the tool_use id that started it) and
+    per API message id, taking the field-wise largest value seen for that message: a reply's usage
+    arrives in message_start (input), message_delta (output so far) and the assistant event.
+    """
+
+    def __init__(self):
+        self.session_id = ""
+        self.model = ""
+        self.steps: list[tuple[float, str]] = []
+        self.result: dict | None = None
+        self.msgs: dict[str, dict] = {}  # message id -> {"agent", "model", "tokens"}
+        self.current: dict[str, str] = {}  # agent key -> message id of its reply in progress
+        self.agents: dict[str, dict] = {}  # agent key -> {"name", "type", "model"}
+        self.files: list[str] = []  # paths given to Edit / Write / NotebookEdit
+        self.texts: list[str] = []  # last assistant messages
+        self.refused_edits: list[str] = []  # Edit / Write calls the CLI refused
+        self._tool_names: dict[str, str] = {}  # tool_use id -> tool name
+        self.auth_error = False
+        self.events = 0
+
+    def _agent(self, key: str) -> dict:
+        return self.agents.setdefault(key, {"name": "Main agent" if not key else "Helper", "type": "", "model": ""})
+
+    def _usage(self, key: str, mid: str, model: str, usage: dict) -> None:
+        rec = self.msgs.setdefault(mid, {"agent": key, "model": "", "tokens": dict.fromkeys(TOKEN_KEYS, 0)})
+        if model:
+            rec["model"] = model
+            if not self._agent(key)["model"]:
+                self._agent(key)["model"] = model
+        new = usage_tokens(usage)
+        rec["tokens"] = {k: max(rec["tokens"][k], new[k]) for k in TOKEN_KEYS}
+
+    def feed(self, ev: dict, now: float) -> list[str]:
+        self.events += 1
+        new: list[str] = []
+        if not self.session_id and isinstance(ev.get("session_id"), str) and SESSION_RE.match(ev["session_id"]):
+            self.session_id = ev["session_id"]
+        kind, sub = ev.get("type"), ev.get("subtype")
+        akey = str(ev.get("parent_tool_use_id") or "")
+        helper = "Helper: " if akey else ""
+        if kind == "stream_event":
+            se = ev.get("event") if isinstance(ev.get("event"), dict) else {}
+            if se.get("type") == "message_start" and isinstance(se.get("message"), dict):
+                m = se["message"]
+                mid = str(m.get("id") or f"n{self.events}")
+                self.current[akey] = mid
+                self._usage(akey, mid, str(m.get("model") or ""), m.get("usage") or {})
+            elif se.get("type") == "message_delta" and isinstance(se.get("usage"), dict):
+                mid = self.current.get(akey)
+                if mid:
+                    self._usage(akey, mid, "", se["usage"])
+            return new
+        if kind == "system" and sub == "init":
+            self.model = str(ev.get("model") or self.model)
+            self._agent("")["model"] = self._agent("")["model"] or self.model
+            new.append("Started")
+        elif kind == "system" and sub == "api_retry":
+            err = str(ev.get("error") or ev.get("error_status") or "")
+            if err in ("authentication_failed",) or ev.get("error_status") == 401:
+                self.auth_error = True
+            new.append(f"The API call failed ({_short(err, 60)}); trying again (attempt {ev.get('attempt', '?')})")
+        elif kind == "assistant":
+            msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+            usage = msg.get("usage")
+            if isinstance(usage, dict):
+                self._usage(akey, str(msg.get("id") or f"n{self.events}"), str(msg.get("model") or ""), usage)
+            for block in msg.get("content") or []:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "text" and str(block.get("text") or "").strip():
+                    text = str(block["text"]).strip()
+                    if not helper:
+                        self.texts = (self.texts + [text[:4000]])[-6:]
+                    new.append(f"{helper}Says: {_short(text, 160)}")
+                elif block.get("type") == "tool_use":
+                    name, inp = str(block.get("name") or ""), block.get("input")
+                    if block.get("id"):
+                        self._tool_names[str(block["id"])] = name
+                    if name in ("Agent", "Task") and block.get("id") and isinstance(inp, dict):
+                        a = self._agent(str(block["id"]))
+                        a["name"] = _short(inp.get("description") or "Helper", 60)
+                        a["type"] = _short(inp.get("subagent_type") or "", 40)
+                    if name in ("Edit", "Write", "MultiEdit", "NotebookEdit") and isinstance(inp, dict):
+                        p = inp.get("file_path") or inp.get("notebook_path")
+                        if isinstance(p, str) and p not in self.files:
+                            self.files.append(p)
+                    new.append(helper + describe_tool(name, inp))
+        elif kind == "user":
+            msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+            content = msg.get("content")
+            for block in content if isinstance(content, list) else []:
+                if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error"):
+                    c = block.get("content")
+                    if isinstance(c, list):
+                        c = " ".join(str(x.get("text", "")) for x in c if isinstance(x, dict))
+                    tname = self._tool_names.get(str(block.get("tool_use_id") or ""), "")
+                    if tname in ("Edit", "Write", "MultiEdit", "NotebookEdit") and re.search(r"permission|denied|not granted|haven't granted", str(c), re.I):
+                        self.refused_edits.append(tname)
+                    new.append(f"{helper}A tool call was refused or failed: {_short(c, 140)}")
+        elif kind == "result":
+            self.result = ev
+            for d in ev.get("permission_denials") or []:
+                if isinstance(d, dict) and d.get("tool_name") in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+                    if d["tool_name"] not in self.refused_edits:
+                        self.refused_edits.append(str(d["tool_name"]))
+            new.append("Finished its turn" + (" with an error" if ev.get("is_error") else ""))
+        self.steps = (self.steps + [(now, s) for s in new])[-STEPS_KEPT:]
+        return new
+
+    def stream_tokens(self) -> dict:
+        out = dict.fromkeys(TOKEN_KEYS, 0)
+        for m in self.msgs.values():
+            out = _add_tokens(out, m["tokens"])
+        return out
+
+    def _model_usage(self) -> dict:
+        mu = (self.result or {}).get("modelUsage")
+        return mu if isinstance(mu, dict) and mu else {}
+
+    def totals(self) -> dict:
+        """Whole-job tokens: the result's modelUsage when there is one, else the stream's running count."""
+        mu = self._model_usage()
+        if mu:
+            out = dict.fromkeys(TOKEN_KEYS, 0)
+            for v in mu.values():
+                if isinstance(v, dict):
+                    out = _add_tokens(out, model_usage_tokens(v))
+            return out
+        return self.stream_tokens()
+
+    def tokens(self) -> dict:
+        """Page and report shape: tokens in (input + cache) and out, plus the parts."""
+        t = self.totals()
+        return {"in": tokens_in(t), "out": t["output"], **t}
+
+    def counted_cost(self) -> tuple[float, bool]:
+        """(dollars counted from the stream's tokens so far, every model had a price). A model with
+        no price is charged at the worst-case rates, so the cap still holds."""
+        total, priced = 0.0, True
+        for m in self.msgs.values():
+            c, ok = cap_price_tokens(m["model"] or self.model, m["tokens"])
+            total += c
+            priced = priced and ok
+        return total, priced
+
+    def job_cost(self) -> tuple[float, bool]:
+        """(measured dollars for the whole run, every model had a price). The result's modelUsage
+        holds every token (the stream misses some final output counts); without a result, or when
+        the stream counted more, the stream's count is used. Never the program's own dollar figure."""
+        counted, priced = self.counted_cost()
+        mu = self._model_usage()
+        if not mu:
+            return counted, priced
+        total, ok_all = 0.0, True
+        for model, v in mu.items():
+            if isinstance(v, dict):
+                c, ok = cap_price_tokens(model, model_usage_tokens(v))
+                total += c
+                ok_all = ok_all and ok
+        if total >= counted:
+            return total, ok_all
+        return counted, priced
+
+    def agent_rows(self) -> list[dict]:
+        """One row per agent from the stream, plus a "Not matched to an agent" row per model when
+        the result's modelUsage holds more than the stream showed (the CLI does not stream every
+        reply's final usage, so the gap cannot be split between agents honestly)."""
+        rows: dict[str, dict] = {}
+        for m in self.msgs.values():
+            key = m["agent"]
+            a = self._agent(key)
+            r = rows.setdefault(key, {"name": a["name"], "type": a["type"], "model": a["model"] or m["model"] or self.model, "tokens": dict.fromkeys(TOKEN_KEYS, 0), "cost": 0.0, "priced": True})
+            r["tokens"] = _add_tokens(r["tokens"], m["tokens"])
+            c = price_tokens(m["model"] or self.model, m["tokens"])
+            if c is None:
+                r["priced"] = False
+            else:
+                r["cost"] += c
+        for key, a in self.agents.items():  # a helper that has not replied yet still gets a row
+            if key and key not in rows:
+                rows[key] = {"name": a["name"], "type": a["type"], "model": a["model"], "tokens": dict.fromkeys(TOKEN_KEYS, 0), "cost": 0.0, "priced": True}
+        out = []
+        for key in sorted(rows, key=lambda k: (k != "", k)):
+            r = rows[key]
+            out.append({"name": r["name"], "type": r["type"], "model": r["model"], "in": tokens_in(r["tokens"]), "out": r["tokens"]["output"], "cost": round(r["cost"], 6) if r["priced"] else None, "main": key == ""})
+        for model, v in self._model_usage().items():
+            if not isinstance(v, dict):
+                continue
+            final = model_usage_tokens(v)
+            seen = dict.fromkeys(TOKEN_KEYS, 0)
+            for m in self.msgs.values():
+                if price_key(m["model"] or self.model) == price_key(model) or (m["model"] or self.model) == model:
+                    seen = _add_tokens(seen, m["tokens"])
+            gap = {k: max(0, final[k] - seen[k]) for k in TOKEN_KEYS}
+            if any(gap.values()):
+                cost = price_tokens(model, gap)
+                out.append({"name": "Not matched to an agent", "type": "", "model": model, "in": tokens_in(gap), "out": gap["output"], "cost": round(cost, 6) if cost is not None else None, "main": False, "unmatched": True})
+        return out
+
+
+def replay_log(path: Path) -> "StreamState":
+    """Feed a Sidecar job log (`{"t": .., "e": event}` lines) through a fresh StreamState."""
+    st = StreamState()
+    try:
+        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return st
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        ev = rec.get("e") if isinstance(rec, dict) and isinstance(rec.get("e"), dict) else rec
+        if isinstance(ev, dict):
+            st.feed(ev, float(rec.get("t") or 0) if isinstance(rec, dict) and _finite_number(rec.get("t")) else 0.0)
+    return st
+
+
+NOT_DONE_RE = re.compile(r"(?:^|\n)\s*(?:\*\*)?\s*not done\b", re.I)
+
+
+class LineReader:
+    """Reads whole new lines from a file another process is still writing."""
+
+    MAX_PARTIAL = 4 * 1024 * 1024
+
+    def __init__(self, path: Path, keys: list[str] | None = None):
+        self.path = Path(path)
+        self.pos = 0
+        self.partial = b""
+        self.keys = keys if keys is not None else []
+
+    def read(self, final: bool = False) -> list[bytes]:
+        try:
+            with self.path.open("rb") as f:
+                f.seek(self.pos)
+                data = f.read()
+                self.pos = f.tell()
+        except OSError:
+            data = b""
+        buf = self.partial + data
+        lines = buf.split(b"\n")
+        self.partial = lines.pop()
+        if final and self.partial:
+            lines.append(self.partial)
+            self.partial = b""
+        elif len(self.partial) > self.MAX_PARTIAL:  # an endless line: pass most of it on, keep the end
+            for k in self.keys:  # redact the whole buffer first; a key still being written sits in the kept 4 KB
+                self.partial = self.partial.replace(k.encode("utf-8"), REDACTED.encode("utf-8"))
+            lines.append(self.partial[:-4096])
+            self.partial = self.partial[-4096:]
+        return lines
+
+
+@dataclass
+class Run:
+    job: Job
+    path: Path
+    started: float
+    room: float  # room under the cap at start: only the program's silent --max-budget-usd stop
+    proc: subprocess.Popen | None = None
+    thread: threading.Thread | None = None
+    outcome: str = ""  # exit | timeout | error | killed
+    returncode: int | None = None
+    stdout: str = ""  # redacted
+    stderr: str = ""  # redacted
+    killed: bool = False
+    jobobj: WinJob | None = None
+    launched: bool = False  # claude was started (it may have spent)
+    charged: bool = False  # its cost is in the ledger
+    stopped_by_user: bool = False
+    stopped_for_cap: bool = False  # the cap was lowered below what the running jobs hold
+    key: str = ""  # the key this job was started with (redacted even after a key change)
+    live: StreamState = field(default_factory=StreamState)
+    brief: str = ""  # the original brief (a continuation's body is only the new message)
+    history: str = ""  # path of the earlier report a continuation or retry replaced
+    outputs_mtime: dict = field(default_factory=dict)  # job `outputs:` path -> mtime at start (None: missing)
+
+
+def _mtime(p: Path) -> float | None:
+    try:
+        return p.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+@dataclass
+class Finished:
+    id: str
+    title: str
+    model: str
+    result: str
+    cost: float
+
+
+# Plain words for each result, for the page and the reports.
+RESULT_WORDS = {
+    "pass": "Finished",
+    "not_done": "Not done",
+    "fail":"Finished, but Claude said the job did not succeed",
+    "timeout": "Ran past its time limit and was stopped",
+    "killed": "Stopped because Sidecar was quit",
+    "stopped": "Stopped by you",
+    "cap_lowered": "Stopped: the spend cap was reached",
+    "error": "Sidecar could not run it",
+    "auth_error": "The API key was refused",
+    "interrupted": "Sidecar closed while it was running",
+    "rejected": "The job file was not valid",
+}
+SUBTYPE_WORDS = {
+    "error_max_budget_usd": "it hit the safety stop: the room that was left under the spend cap when it started",
+    "error_max_turns": "it ran out of turns",
+    "error_during_execution": "something broke while it worked",
+}
+
+
+def _state_number(v, default):
+    if not _finite_number(v) or v < 0:
+        return default
+    return float(v)
+
+
+# ---------------------------------------------------------------- sidecar
+
+
+@dataclass
+class Sidecar:
+    root: Path  # <project>/.sidecar
+    repo: Path  # the project folder jobs run in
+    claude_cmd: list[str]
+    api_key: str
+    clock: object = time.time
+    cap: float | None = None  # sets the cap; None keeps the saved one (no default: the user types it)
+    cfg: Config | None = None  # sidecar.toml; None reads it from the project folder
+    permission_mode: str = DEFAULT_PERMISSION_MODE
+    started: bool = True  # the page creates Sidecar with False; nothing runs until Start
+    running: dict = field(default_factory=dict)
+    finished: list = field(default_factory=list)
+    paused: bool = False
+    stopping: bool = False
+    cap_reached: bool = False
+    waiting_room: bool = False  # under the cap, but running jobs hold the rest of it; clears each tick
+    message: str = ""
+    alert: str = ""  # stays on screen until Sidecar restarts (refused key)
+
+    def __post_init__(self):
+        self.root = Path(self.root)
+        self.repo = Path(self.repo)
+        if self.cfg is None:
+            self.cfg = load_config(self.repo)
+        self.dirs = {"root": self.root}
+        for name in ("queue", "running", "done", "failed", "tmp", "logs", "history", "held", "briefs"):
+            self.dirs[name] = self.root / name
+            self.dirs[name].mkdir(parents=True, exist_ok=True)
+        self.ledger = self.root / "ledger.csv"
+        self.usage_file = self.root / "usage.jsonl"
+        self._keys: list[str] = [self.api_key] if self.api_key else []
+        self.activity: list[dict] = []  # newest last
+        self._lock = threading.RLock()
+        self.state = self._load_state()
+        if self.cap is not None:
+            if self.state["cap"] is None:
+                self.state["count_since"] = datetime.now().isoformat(timespec="seconds")
+                self.state["spent"] = 0.0
+            self.state["cap"] = float(self.cap)
+        if self.state["cap"] is not None:
+            self.state["spent"] = max(self.state["spent"], ledger_total(self.ledger, self.state["count_since"]))
+        self.queue_empty_since: float | None = None
+        self.job_settings = self.root / "job-settings.json"
+        atomic_write(self.job_settings, json.dumps(JOB_SETTINGS) + "\n")
+        write_readme_for_claude(self.root, self.cfg)
+        self._recover_running()
+        # Read after recovery, so a job the last run left running shows here too.
+        for row in read_ledger(self.ledger)[-8:]:
+            try:
+                self.finished.append(Finished(row["id"], row["id"], row["model"], row["result"], float(row["cost_usd"])))
+            except (KeyError, TypeError, ValueError):
+                pass
+        for f in self.dirs["tmp"].iterdir():  # raw output left by a crash
+            self._remove_raw(f)
+        self.save_state()
+
+    # ---- state
+    def _load_state(self) -> dict:
+        p = self.root / "state.json"
+        raw: object = {}
+        if p.exists():
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                raw = {}
+        if not isinstance(raw, dict):
+            raw = {}
+        self.legacy_state = False
+        cap = _state_number(raw.get("cap"), None)
+        if cap is not None and cap <= 0:
+            cap = None
+        since = raw.get("count_since")
+        par = raw.get("parallel")
+        if not (isinstance(par, int) and not isinstance(par, bool) and 1 <= par <= MAX_PARALLEL):
+            par = DEFAULT_PARALLEL
+        return {
+            "parallel": par,
+            "cap": cap,
+            "count_since": since if isinstance(since, str) and cap is not None else None,
+            "spent": _state_number(raw.get("spent"), 0.0) if cap is not None else 0.0,
+        }
+
+    def save_state(self) -> None:
+        keys = ("cap", "count_since", "spent", "parallel")
+        keep = {k: self.state.get(k) for k in keys}
+        atomic_write(self.root / "state.json", json.dumps(keep, indent=2) + "\n")
+
+    def redact(self, text: str) -> str:
+        for k in self._keys:
+            text = redact(text, k)
+        return text or ""
+
+    def set_key(self, key: str | None) -> None:
+        """New key for jobs started from now on. Old keys stay redacted."""
+        self.api_key = key or ""
+        if key and key not in self._keys:
+            self._keys.append(key)
+
+    def set_cap(self, cap: float, restart: bool = False) -> None:
+        """Set the spend cap. The count restarts from $0 when asked, or when no cap was set yet.
+        The ledger keeps every row either way."""
+        if not (_finite_number(cap) and 0 < cap <= 1_000_000):
+            raise ValueError("the cap must be a number of dollars above 0")
+        with self._lock:
+            if restart or self.state["cap"] is None:
+                self.state["count_since"] = datetime.now().isoformat(timespec="seconds")
+                self.state["spent"] = 0.0
+            self.state["cap"] = float(cap)
+            self.save_state()
+        self.log(f"Spend cap set to ${cap:.2f}" + (", count restarted from $0" if restart else ""))
+        # A running job is charged in the window it ends in, so the new cap must hold spent plus
+        # what the running jobs have spent so far; if it does not, they are all stopped.
+        self._cap_check()
+
+    def set_parallel(self, n) -> None:
+        """Jobs at once: a total cap on running jobs across all lanes (lane limits still apply).
+        Lowering it never stops running jobs; new ones wait until the count is under it."""
+        if not (isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= MAX_PARALLEL):
+            raise ValueError(f"jobs at once must be a whole number from 1 to {MAX_PARALLEL}")
+        with self._lock:
+            self.state["parallel"] = n
+            self.save_state()
+        self.log(f"Jobs at once set to {n}")
+
+    def note(self, job_id: str, title: str, text: str) -> None:
+        """One line in the combined activity list."""
+        self.activity.append({"t": time.time(), "id": job_id, "title": self.redact(title), "text": self.redact(text)})
+        if len(self.activity) > 600:
+            del self.activity[:100]
+
+    def log(self, msg: str) -> None:
+        msg = self.redact(redact(msg, self.api_key))
+        self.message = msg
+        self.note("", APP_NAME, msg)
+        try:
+            with (self.root / "sidecar.log").open("a", encoding="utf-8") as f:
+                f.write(f"{datetime.now().isoformat(timespec='seconds')} {msg}\n")
+        except OSError:
+            pass
+
+    def log_path(self, job_id: str) -> Path:
+        return self.dirs["logs"] / f"{job_id}.jsonl"
+
+    def write_log(self, job_id: str, event: dict) -> None:
+        """Append one already-redacted event to the job's log, with the time."""
+        line = json.dumps({"t": round(time.time(), 3), "e": event}, ensure_ascii=False)
+        if len(line) > MAX_LOG_LINE:
+            cut = {"type": event.get("type", "raw"), "subtype": event.get("subtype"), "text": f"[event cut: {len(line)} characters]", "head": line[: MAX_LOG_LINE // 2]}
+            line = json.dumps({"t": round(time.time(), 3), "e": cut}, ensure_ascii=False)
+        with self.log_path(job_id).open("a", encoding="utf-8", newline="\n") as f:
+            f.write(line + "\n")
+
+    def _sidecar(self, job_id: str) -> Path:
+        """Crash-recovery note next to a running job: its session id and first brief."""
+        return self.dirs["running"] / f"{job_id}.run.json"
+
+    def _recover_running(self) -> None:
+        for side in self.dirs["running"].glob("*.run.json"):
+            if not (self.dirs["running"] / f"{side.name[: -len('.run.json')]}.md").exists():
+                side.unlink(missing_ok=True)
+        for f in sorted(self.dirs["running"].glob("*.md")):
+            side = self._sidecar(f.stem)
+            info: dict = {}
+            try:
+                loaded = json.loads(side.read_text(encoding="utf-8"))
+                info = loaded if isinstance(loaded, dict) else {}
+            except (OSError, ValueError):
+                info = {}
+            sid = info.get("session_id") if isinstance(info.get("session_id"), str) and SESSION_RE.match(info.get("session_id") or "") else ""
+            # Charge what its log's tokens show (measured, never estimated).
+            st = replay_log(self.log_path(f.stem))
+            sid = sid or st.session_id
+            cost, priced = st.job_cost()
+            how = "counted from tokens; the log may be incomplete" + ("" if priced else "; a model had no listed price, so the worst-case price was used")
+            body = f.read_text(encoding="utf-8", errors="replace")
+            try:
+                job = parse_job(body, f.stem, self.cfg)
+                title, model, effort, lane, brief = job.title, job.model, job.effort, job.lane, (info.get("brief") or job.body)
+            except JobError:
+                title, model, effort, lane, brief = f.stem, "?", "", "", body
+            out_tail = self.redact(redact(read_tail(self.dirs["tmp"] / f"{f.stem}.out"), self.api_key))[-4000:]
+            report = (
+                f"---\nid: {f.stem}\ntitle: {title}\nmodel: {model}\neffort: {effort}\nlane: {lane}\nresult: interrupted\n"
+                f"cost_usd: {cost:.4f} ({how}, Sidecar stopped mid-run)\nsession_id: {sid}\n"
+                f"finished: {datetime.now().isoformat(timespec='seconds')}\n---\n\n## Report\n\n"
+                f"Sidecar stopped while this job ran (crash or window closed). Charged ${cost:.4f} ({how}).\n"
+                "Check the working tree for half-done changes. "
+                + ("Continue picks up the same Claude session.\n\n" if sid else "It has no session id, so Retry starts it over.\n\n")
+                + (f"## Output so far\n\n{out_tail}\n\n" if out_tail.strip() else "")
+                + "## Brief\n\n"
+                + self.redact(redact(str(brief), self.api_key))
+            )
+            atomic_write(self.dirs["failed"] / f.name, report)
+            f.unlink()
+            side.unlink(missing_ok=True)
+            append_ledger(self.ledger, f.stem, model, cost, 0.0, "interrupted")
+            self.state["spent"] = round(self.state["spent"] + cost, 6)
+            self.log(f"{f.stem}: left in running/ by an earlier run, moved to failed/, charged ${cost:.2f} ({how})")
+
+    # ---- money
+    @property
+    def spent(self) -> float:
+        return float(self.state["spent"])
+
+    def run_cost(self, run: Run) -> tuple[float, str]:
+        """(dollars this run has spent so far, how it was found). Always measured: tokens so far x
+        prices.json ($0 before the first reply arrives). "counted": every model had a price.
+        "worst_case": a model had no listed price, so its tokens count at the worst-case price."""
+        cost, priced = run.live.job_cost()
+        return cost, ("counted" if priced else "worst_case")
+
+    def live_cost(self) -> float:
+        """What the running jobs have spent so far (not yet in self.spent)."""
+        return sum(self.run_cost(r)[0] for r in self.running.values() if not r.charged)
+
+    def headroom(self) -> float:
+        if self.state["cap"] is None:
+            return 0.0  # no cap typed yet: nothing may start
+        return float(self.state["cap"]) - self.spent - self.live_cost()
+
+    def _cap_check(self) -> None:
+        """Hard cap: finished cost plus the running jobs' live cost. At the cap nothing new starts
+        and every running job is stopped (its session stays resumable)."""
+        cap = self.state["cap"]
+        if cap is None:
+            self.cap_reached = False
+            return
+        victims = []
+        with self._lock:
+            self.cap_reached = self.spent + self.live_cost() >= float(cap)
+            if self.cap_reached:
+                for run in self.running.values():
+                    if not run.killed:
+                        run.stopped_for_cap = True
+                        run.killed = True
+                        victims.append(run)
+        for run in victims:
+            self._kill_run(run)
+            self.log(f"{run.job.id}: stopped, the spend cap was reached (Continue picks it up after you raise the cap)")
+
+    def blocked_reason(self) -> str:
+        """Why no new job starts right now, in plain words ('' when jobs may start)."""
+        if self.state["cap"] is None:
+            return "No spend cap yet. Type one to start."
+        if not self.api_key:
+            return "No API key saved."
+        if not self.started:
+            return "Waiting for you to click Start."
+        if self.alert:
+            return "Paused: the API key was refused."
+        if self.paused:
+            return "Paused."
+        if self.stopping:
+            return "Stopping after the running jobs."
+        if self.cap_reached:
+            return "Spend cap reached. Running jobs were stopped and no new jobs start until you raise the cap."
+        if self.waiting_room:
+            return f"Waiting: less than ${MIN_JOB_BUDGET:.0f} is left under the cap while jobs run. The next job starts if one ends cheaper, or when you raise the cap."
+        return ""
+
+    # ---- queue
+    def queued_files(self) -> list[Path]:
+        def mtime(p: Path) -> float:
+            try:
+                return p.stat().st_mtime
+            except OSError:
+                return 0.0
+
+        return sorted(self.dirs["queue"].glob("*.md"), key=lambda p: (mtime(p), p.name))
+
+    def lane_count(self, lane: str) -> int:
+        return sum(1 for r in self.running.values() if r.job.lane == lane)
+
+    def safe_tick(self) -> None:
+        try:
+            self.tick()
+        except Exception as e:
+            self.log(f"tick failed ({type(e).__name__}: {e}); carrying on")
+
+    def tick(self) -> None:
+        self._collect()
+        cap = self.state["cap"]
+        self._cap_check()
+        self.waiting_room = False
+        if cap is not None and self.api_key and self.started and not (self.paused or self.stopping or self.cap_reached):
+            for f in self.queued_files():
+                try:
+                    if not self._consider(f):
+                        break
+                except Exception as e:
+                    self.log(f"{f.stem}: skipped this tick ({type(e).__name__}: {e})")
+        empty = not self.queued_files()
+        if empty and self.queue_empty_since is None:
+            self.queue_empty_since = self.clock()
+        elif not empty:
+            self.queue_empty_since = None
+        self.auto_check()
+
+    def _consider(self, f: Path) -> bool:
+        """Start f if it may start. False means: start nothing more this tick."""
+        if f.stem in self.running or (self.dirs["running"] / f.name).exists():
+            return True  # same id still running: leave this one queued
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return True  # being written right now; next tick
+        try:
+            job = parse_job(text, f.stem, self.cfg)
+        except JobError as e:
+            self._reject(f, str(e))
+            return True
+        if len(self.running) >= self.state["parallel"]:
+            return False  # jobs at once reached: nothing more starts this tick
+        if self.lane_count(job.lane) >= self.cfg.lanes.get(job.lane, 1):
+            return True
+        # Re-checked before every start: the cap minus what is spent and what the jobs already
+        # running have cost so far.
+        room = self.headroom()
+        if room < MIN_JOB_BUDGET:
+            # Less than the minimum left under the cap: nothing more starts. With jobs running
+            # that is a wait (they may end cheaper than the rest); with none it is the cap.
+            if self.running:
+                self.waiting_room = True
+            else:
+                self.cap_reached = True
+            return False
+        # No per-job budget. The program still gets --max-budget-usd = the room left under the
+        # cap now, as a silent safety stop; Sidecar's own cap check stops jobs first.
+        self._start(f, job, room)
+        return True
+
+    def _reject(self, f: Path, why: str) -> None:
+        text = f.read_text(encoding="utf-8", errors="replace")
+        report = f"---\nid: {f.stem}\nresult: rejected\ncost_usd: 0\n---\nBad job file: {why}\n\n## File\n\n{redact(text, self.api_key)}"
+        atomic_write(self.dirs["failed"] / f.name, report)
+        f.unlink()
+        self.log(f"{f.stem}: rejected ({why})")
+
+    def _start(self, f: Path, job: Job, room: float) -> None:
+        side = self._sidecar(job.id)
+        brief, history = job.body, ""
+        old = self.report_path(job.id)
+        if job.resume:
+            brief = self.original_brief(job.id).strip() or job.body
+        if old:  # a continuation or retry of a finished job: keep the earlier report in history/
+            history = str(self.dirs["history"] / f"{job.id}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.md")
+            os.replace(old, history)
+        if not job.resume:
+            atomic_write(self._brief_path(job.id), job.body)
+        atomic_write(side, json.dumps({"session_id": job.resume, "brief": brief}) + "\n")  # crash recovery reads this
+        try:
+            path = move_job(f, self.dirs["running"])
+        except OSError:
+            side.unlink(missing_ok=True)
+            raise
+        run = Run(job=job, path=path, started=time.time(), room=room, key=self.api_key, brief=brief, history=history)
+        run.outputs_mtime = {p: _mtime(self.repo / p) for p in job.outputs}
+        run.live.session_id = job.resume
+        try:
+            if job.resume:
+                self.write_log(job.id, {"type": "sidecar", "text": self.redact(f"Continued the same Claude session. Your message:\n{job.body.strip()}")})
+            else:
+                self.write_log(job.id, {"type": "sidecar", "text": "Started over from the brief." if history else "Job started.", "brief": self.redact(job.body)})
+        except OSError:
+            pass
+        run.thread = threading.Thread(target=self._run, args=(run,), daemon=True)
+        self.running[job.id] = run
+        run.thread.start()
+        self.log(f"{job.id}: {'continued' if job.resume else 'started'} ({job.model}/{job.effort}, {job.lane})")
+
+    def _make_job_object(self, proc: subprocess.Popen) -> WinJob | None:
+        if os.name != "nt":
+            return None
+        try:
+            return WinJob.for_process(proc)
+        except Exception as e:
+            self.log(f"no job object ({type(e).__name__}: {e}); if Sidecar dies this job's processes keep running")
+            return None
+
+    def _kill_run(self, run: Run) -> None:
+        if run.jobobj:
+            try:
+                run.jobobj.terminate()
+            except Exception:
+                pass
+        if run.proc:
+            kill_tree(run.proc)
+
+    def _end_job_object(self, run: Run) -> None:
+        """Kill whatever the job left running, then drop the job object."""
+        jobobj, run.jobobj = run.jobobj, None
+        if jobobj:
+            try:
+                jobobj.terminate()
+                jobobj.close()
+            except Exception:
+                pass
+
+    def _remove_raw(self, path: Path) -> None:
+        for _ in range(50):  # a killed process can hold the file for a moment
+            try:
+                path.unlink()
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                time.sleep(0.1)
+        try:
+            path.write_bytes(b"")
+            self.log(f"could not delete {path.name}; emptied it instead")
+        except OSError:
+            self.log(f"could not delete or empty {path}")
+
+    def _pump(self, run: Run, reader: "LineReader", final: bool = False) -> None:
+        """Read the job's new stdout lines: redact each whole line first, then log and parse it."""
+        for raw_line in reader.read(final):
+            text = self.redact(redact(raw_line.decode("utf-8", errors="replace").rstrip("\r"), run.key))
+            if not text.strip():
+                continue
+            try:
+                ev = json.loads(text)
+            except ValueError:
+                ev = None
+            if not isinstance(ev, dict):
+                ev = {"type": "raw", "text": text[:MAX_LOG_LINE]}
+            if ev.get("type") == "stream_event":
+                # --include-partial-messages: keep only the usage of message_start / message_delta,
+                # cut down, so the log stays about the size it was. Text and tool deltas are dropped.
+                se = ev.get("event") if isinstance(ev.get("event"), dict) else {}
+                if se.get("type") == "message_start" and isinstance(se.get("message"), dict):
+                    m = se["message"]
+                    small = {"type": "message_start", "message": {"id": m.get("id"), "model": m.get("model"), "usage": m.get("usage")}}
+                elif se.get("type") == "message_delta":
+                    small = {"type": "message_delta", "usage": se.get("usage")}
+                else:
+                    continue
+                ev = {"type": "stream_event", "event": small, "parent_tool_use_id": ev.get("parent_tool_use_id"), "session_id": ev.get("session_id")}
+            sid = ev.get("session_id")
+            if not run.live.session_id and isinstance(sid, str) and SESSION_RE.match(sid):
+                # On disk before feed() makes it live, so whoever sees the live id (a stop, the
+                # page, a crash restart) finds the same id in the sidecar.
+                try:
+                    atomic_write(self._sidecar(run.job.id), json.dumps({"session_id": sid, "brief": run.brief}) + "\n")
+                except OSError:
+                    pass
+            new = run.live.feed(ev, time.time())
+            try:
+                self.write_log(run.job.id, ev)
+            except OSError:
+                pass
+            for s in new:
+                self.note(run.job.id, run.job.title, s)
+
+    def _run(self, run: Run) -> None:
+        tmp = self.dirs["tmp"]
+        raw = {n: tmp / f"{run.job.id}.{n}" for n in ("in", "out", "err")}
+        reader: LineReader | None = None
+        try:
+            cmd = build_command(
+                self.claude_cmd,
+                run.job,
+                run.room,
+                self.permission_mode,
+                settings_path=self.job_settings,
+                cfg=self.cfg,
+            )
+            raw["in"].write_bytes((run.job.body + job_rules(self.cfg)).encode("utf-8"))
+            extra = {} if os.name == "nt" else {"start_new_session": True}
+            with raw["in"].open("rb") as fin, raw["out"].open("wb") as fout, raw["err"].open("wb") as ferr:
+                try:
+                    proc = subprocess.Popen(cmd, stdin=fin, stdout=fout, stderr=ferr, cwd=self.repo, env=child_env(self.api_key), **extra)
+                except OSError as e:
+                    run.outcome, run.stderr = "error", f"could not start claude: {type(e).__name__}: {e.strerror or ''}"
+                    return
+            run.launched = True
+            run.jobobj = self._make_job_object(proc)
+            run.proc = proc
+            if run.killed:  # stopped before the child existed
+                self._kill_run(run)
+            reader = LineReader(raw["out"], self._keys)
+            deadline = time.time() + run.job.timeout_min * 60
+            while True:
+                try:
+                    proc.wait(timeout=0.25)
+                    run.outcome = "killed" if run.killed else "exit"
+                    break
+                except subprocess.TimeoutExpired:
+                    self._pump(run, reader)
+                    if time.time() < deadline:
+                        continue
+                    self._kill_run(run)
+                    run.outcome = "killed" if run.killed else "timeout"
+                    try:
+                        proc.wait(timeout=KILL_WAIT_S)
+                    except subprocess.TimeoutExpired:
+                        self.log(f"{run.job.id}: still alive {KILL_WAIT_S}s after kill")
+                    break
+            run.returncode = proc.returncode
+        except Exception as e:
+            run.outcome = "error"
+            run.stderr = f"sidecar error: {type(e).__name__}: {e}"
+            if run.proc:
+                self._kill_run(run)
+        finally:
+            self._end_job_object(run)
+            try:
+                if run.launched:
+                    self._pump(run, reader or LineReader(raw["out"], self._keys), final=True)
+            except Exception as e:
+                self.log(f"{run.job.id}: could not read the last events ({type(e).__name__})")
+            try:
+                run.stdout = self.redact(redact(read_tail(raw["out"]), self.api_key))
+                run.stderr = self.redact(redact(read_tail(raw["err"]), self.api_key)) + (("\n" + run.stderr) if run.stderr else "")
+            except Exception as e:
+                run.stderr = redact(f"{run.stderr}\ncould not read output: {type(e).__name__}: {e}", self.api_key)
+            for p in raw.values():
+                self._remove_raw(p)
+
+    def _collect(self) -> None:
+        for job_id, run in list(self.running.items()):
+            if run.thread and not run.thread.is_alive():
+                del self.running[job_id]
+                try:
+                    self._finish(run)
+                except Exception as e:
+                    self.log(f"{job_id}: report failed ({type(e).__name__}: {e})")
+                    try:
+                        self._finish_fallback(run)
+                    except Exception as e2:
+                        self.log(f"{job_id}: fallback failed too ({type(e2).__name__}: {e2})")
+
+    def _is_auth_error(self, run: Run, data: dict | None, text: str) -> bool:
+        if data and _finite_number(data.get("total_cost_usd")) and data["total_cost_usd"] > 0:
+            return False  # it spent, so the key worked
+        return bool(run.live.auth_error or AUTH_ERROR_RE.search(run.stderr) or AUTH_ERROR_RE.search(text))
+
+    def _finish(self, run: Run) -> None:
+        job, key = run.job, self.api_key
+        data = run.live.result or parse_result(run.stdout)
+        if data is not None and data.get("type", "result") != "result":
+            data = None  # stream-json without a result event: no report, no cost
+        duration = time.time() - run.started
+        passed = run.outcome == "exit" and run.returncode == 0 and bool(data) and not data.get("is_error")
+        text = (data or {}).get("result") or ""
+        if not isinstance(text, str):
+            text = json.dumps(text)
+        if not text and not data:
+            text = "\n".join(run.live.texts[-1:]) or self.redact(redact(run.stdout, key))[-4000:]
+        auth = not passed and run.launched and self._is_auth_error(run, data, text)
+        sid = run.live.session_id or str((data or {}).get("session_id") or "") or job.resume
+        sid = sid if SESSION_RE.match(sid or "") else ""
+        # Measured only: the tokens the stream showed x prices.json. The program's own
+        # total_cost_usd is never charged (it can be an estimate). A model with no listed price
+        # counts at the worst-case price so the cap still holds.
+        if auth or not run.launched:
+            cost, priced = 0.0, True  # key refused, or the program never started
+        else:
+            cost, priced = run.live.job_cost()
+        cost_source = "counted" if priced else "worst_case"
+        cost_note = "counted from tokens" if priced else "counted from tokens; a model had no listed price, so the worst-case price was used"
+        not_done = ""
+        if passed:
+            if NOT_DONE_RE.search(text or ""):
+                not_done = "its report says the job is not done"
+            elif run.live.refused_edits:
+                not_done = f"file changes were refused ({', '.join(sorted(set(run.live.refused_edits)))})"
+            else:
+                unchanged = [p for p, m in run.outputs_mtime.items() if _mtime(self.repo / p) == m]
+                if unchanged:
+                    not_done = "these files it was to change are unchanged: " + ", ".join(unchanged)
+        if auth:
+            result = "auth_error"
+        elif passed and not_done:
+            result = "not_done"
+        elif passed:
+            result = "pass"
+        elif run.stopped_by_user:
+            result = "stopped"
+        elif run.stopped_for_cap:
+            result = "cap_lowered"
+        else:
+            result = run.outcome if run.outcome in ("timeout", "killed", "error") else "fail"
+        subtype = str((data or {}).get("subtype") or "")
+        reason = RESULT_WORDS.get(result, result)
+        if result == "fail" and subtype in SUBTYPE_WORDS:
+            reason += f": {SUBTYPE_WORDS[subtype]}"
+        elif result == "timeout":
+            reason += f" ({job.timeout_min:g} min)"
+        elif result == "not_done":
+            reason += f": {not_done}"
+        passed = result == "pass"
+        tokens = run.live.tokens()
+        agents = run.live.agent_rows()
+        lines = [
+            "---",
+            f"id: {job.id}",
+            f"title: {job.title}",
+            f"model: {job.model}",
+            f"effort: {job.effort}",
+            f"lane: {job.lane}",
+            f"result: {result}",
+            f"reason: {reason}",
+            f"cost_usd: {cost:.4f}" + (f" ({cost_note})" if cost_note else ""),
+            f"duration_s: {duration:.1f}",
+            f"exit_code: {run.returncode}",
+            f"subtype: {subtype}",
+            f"session_id: {sid}",
+            f"continued: {'yes' if job.resume else 'no'}",
+            f"tokens_in: {tokens['in']}",
+            f"tokens_out: {tokens['out']}",
+            f"log: {self.log_path(job.id)}",
+            f"finished: {datetime.now().isoformat(timespec='seconds')}",
+            "---",
+            "",
+            "## Report",
+            "",
+            text.strip() or "(no report text)",
+            "",
+        ]
+        if not passed and run.stderr.strip():
+            lines += ["## Stderr (last 40 lines)", "", "\n".join(run.stderr.strip().splitlines()[-40:]), ""]
+        if job.resume:
+            lines += ["## Your message", "", job.body.strip(), ""]
+        lines += ["## Brief", "", (run.brief or job.body).strip(), ""]
+        dest = self.dirs["done" if passed else "failed"] / f"{job.id}.md"
+        atomic_write(dest, self.redact(redact("\n".join(lines), key)))
+        with self._lock:
+            append_ledger(self.ledger, job.id, job.model, cost, duration, result)
+            run.charged = True
+            self.state["spent"] = round(self.spent + cost, 6)
+            self.save_state()
+        try:
+            with self.usage_file.open("a", encoding="utf-8", newline="\n") as f:
+                rec = {"time": datetime.now().isoformat(timespec="seconds"), "id": job.id, "title": self.redact(job.title), "model": job.model}
+                rec.update({"cost": round(cost, 6), "priced": priced, "cost_source": cost_source, "cost_note": cost_note, "result": result, "tokens": tokens, "agents": agents, "duration_s": round(duration, 1)})
+                f.write(json.dumps(rec) + "\n")
+        except OSError:
+            pass
+        try:
+            self.write_log(job.id, {"type": "sidecar", "text": f"{reason}. Charged ${cost:.4f}" + (f" ({cost_note})" if cost_note else "") + "."})
+        except OSError:
+            pass
+        for p in (run.path, self._sidecar(job.id)):
+            p.unlink(missing_ok=True)
+        self.finished.append(Finished(job.id, job.title, job.model, result, cost))
+        self.finished = self.finished[-8:]
+        self.note(job.id, job.title, f"{reason}. Charged ${cost:.2f}" + (f" ({cost_note})" if cost_note else ""))
+        self.log(f"{job.id}: {result}, ${cost:.2f}, {duration:.0f}s")
+        self._send_held(job, sid, result)
+        if auth:
+            self.paused = True
+            self.alert = (
+                f"The API key was refused (job {job.id}). Sidecar is paused and charged nothing for it. "
+                f"Replace the key on the page, then click Start (or run `{FORGET_KEY_CMD}` and start Sidecar again)."
+            )
+            self.log(f"{job.id}: authentication error, Sidecar paused")
+
+    def _finish_fallback(self, run: Run) -> None:
+        """_finish crashed: charge what it spent (if not yet charged) and move the job out of running/."""
+        job = run.job
+        cost, how = self.run_cost(run)
+        note = "counted from tokens" if how == "counted" else "counted from tokens at the worst-case price"
+        sid = run.live.session_id if SESSION_RE.match(run.live.session_id or "") else ""
+        report = (
+            f"---\nid: {job.id}\ntitle: {job.title}\nmodel: {job.model}\neffort: {job.effort}\nlane: {job.lane}\n"
+            f"result: error\nreason: {RESULT_WORDS['error']}\n"
+            f"cost_usd: {cost:.4f} ({note}, Sidecar failed writing the report)\nsession_id: {sid}\n"
+            f"finished: {datetime.now().isoformat(timespec='seconds')}\n---\n\n"
+            "## Report\n\nSidecar failed while writing this job's report (see .sidecar/sidecar.log).\n\n## Output (tail)\n\n"
+            + run.stdout[-4000:]
+            + "\n\n## Brief\n\n"
+            + (run.brief or job.body)
+        )
+        atomic_write(self.dirs["failed"] / f"{job.id}.md", self.redact(redact(report, self.api_key)))
+        for p in (run.path, self._sidecar(job.id)):
+            p.unlink(missing_ok=True)
+        if not run.charged:
+            with self._lock:
+                append_ledger(self.ledger, job.id, job.model, cost, time.time() - run.started, "error")
+                run.charged = True
+                self.state["spent"] = round(self.spent + cost, 6)
+                self.save_state()
+        self.finished.append(Finished(job.id, job.title, job.model, "error", cost))
+        self.finished = self.finished[-8:]
+
+    def auto_check(self) -> None:
+        """Auto work is gone from Sidecar: jobs come only from files written into the queue."""
+        return
+
+    def auto_idle_reason(self) -> str:
+        return ""
+
+    # ---- quit
+    def kill_all(self) -> None:
+        for run in list(self.running.values()):
+            run.killed = True
+            self._kill_run(run)
+        for run in list(self.running.values()):
+            if run.thread:
+                run.thread.join(timeout=KILL_WAIT_S)
+        self._collect()
+
+    # ---- one job: stop, retry, continue, message
+    def stop_job(self, job_id: str) -> bool:
+        """Kill one running job. It is labelled 'stopped by you'."""
+        run = self.running.get(job_id)
+        if not run:
+            return False
+        run.stopped_by_user = True
+        run.killed = True
+        self._kill_run(run)
+        self.log(f"{job_id}: stopped by you")
+        return True
+
+    def _brief_path(self, job_id: str) -> Path:
+        return self.dirs["briefs"] / f"{job_id}.md"
+
+    def original_brief(self, job_id: str, info: dict | None = None) -> str:
+        """The job's first brief: kept in briefs/ at start; old reports fall back to their Brief section."""
+        try:
+            return self._brief_path(job_id).read_text(encoding="utf-8")
+        except OSError:
+            info = info or self.job_info(job_id)
+            return (info or {}).get("sections", {}).get("Brief", "")
+
+    def report_path(self, job_id: str) -> Path | None:
+        if not SESSION_RE.match(job_id or ""):
+            return None
+        for d in ("done", "failed"):
+            p = self.dirs[d] / f"{job_id}.md"
+            if p.exists():
+                return p
+        return None
+
+    def job_info(self, job_id: str) -> dict | None:
+        """Front matter and sections of a finished job's report."""
+        p = self.report_path(job_id)
+        if not p:
+            return None
+        meta, sections = split_report(p.read_text(encoding="utf-8", errors="replace"))
+        meta["folder"] = p.parent.name
+        st = replay_log(self.log_path(p.stem))
+        agents = st.agent_rows()
+        for a in agents:
+            if a.get("cost") is not None:
+                a["cost"] = round(a["cost"], 4)
+        return {"meta": meta, "sections": sections, "path": p, "agents": agents, "tokens": st.tokens()}
+
+    def _queue_text(self, job_id: str, meta: dict, body: str, resume: str = "") -> Path:
+        dest = self.dirs["queue"] / f"{job_id}.md"
+        if dest.exists() or job_id in self.running:
+            raise ValueError("that job is already queued or running")
+        lines = ["---", f"model: {meta['model']}", f"effort: {meta['effort']}", f"lane: {meta['lane']}", f"title: {meta['title']}"]
+        if resume:
+            lines.append(f"resume: {resume}")
+        if meta.get("timeout_min"):
+            lines.append(f"timeout_min: {meta['timeout_min']}")
+        lines += ["---", body.rstrip() + "\n"]
+        atomic_write(dest, "\n".join(lines))
+        return dest
+
+    def _job_meta(self, info: dict) -> dict:
+        m = info["meta"]
+        meta = {"model": m.get("model", ""), "effort": m.get("effort", ""), "lane": m.get("lane", ""), "title": m.get("title", "")}
+        if meta["model"] not in MODELS or meta["effort"] not in EFFORTS or meta["lane"] not in self.cfg.lanes or not meta["title"]:
+            raise ValueError("this job's report has no model, effort, lane or title, so it cannot be run again")
+        return meta
+
+    def retry(self, job_id: str) -> None:
+        """Queue the job's brief again. It starts over (a new Claude session)."""
+        info = self.job_info(job_id)
+        if not info:
+            raise ValueError("no finished job with that id")
+        brief = self.original_brief(job_id, info).strip()
+        if not brief:
+            raise ValueError("this job's report has no brief")
+        self._queue_text(job_id, self._job_meta(info), brief)
+        self.note(job_id, info["meta"].get("title", ""), "Queued again from the start (Retry).")
+
+    def continue_job(self, job_id: str, message: str = "") -> None:
+        """Queue a turn in the same Claude session (claude --resume). Same cap, lanes and rules."""
+        info = self.job_info(job_id)
+        if not info:
+            raise ValueError("no finished job with that id")
+        sid = info["meta"].get("session_id", "")
+        if not SESSION_RE.match(sid or ""):
+            raise ValueError("this job has no session id, so it cannot be continued; Retry starts it over")
+        message = (message or "").strip() or "Carry on with the job from where you stopped. Finish it, then give your report."
+        if len(message) > 20000:
+            raise ValueError("the message is too long (20,000 characters at most)")
+        self._queue_text(job_id, self._job_meta(info), message, resume=sid)
+        self.note(job_id, info["meta"].get("title", ""), "Will carry on in the same conversation: " + _short(message, 120))
+
+    def _held_path(self, job_id: str) -> Path:
+        return self.dirs["held"] / f"{job_id}.json"
+
+    def held(self, job_id: str) -> list[str]:
+        try:
+            v = json.loads(self._held_path(job_id).read_text(encoding="utf-8"))
+            return [str(x) for x in v] if isinstance(v, list) else []
+        except (OSError, ValueError):
+            return []
+
+    def message_job(self, job_id: str, text: str) -> str:
+        """A message to a job. Running: held and sent when its turn ends. Otherwise: continued now.
+        Returns 'held' or 'queued'."""
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("type a message first")
+        if len(text) > 20000:
+            raise ValueError("the message is too long (20,000 characters at most)")
+        run = self.running.get(job_id)
+        if run:
+            atomic_write(self._held_path(job_id), json.dumps(self.held(job_id) + [text]))
+            self.note(job_id, run.job.title, "Message held; it is sent when the current turn ends: " + _short(text, 100))
+            return "held"
+        self.continue_job(job_id, text)
+        return "queued"
+
+    def _send_held(self, job: Job, sid: str, result: str) -> None:
+        msgs = self.held(job.id)
+        if not msgs:
+            return
+        self._held_path(job.id).unlink(missing_ok=True)
+        if result in ("stopped", "cap_lowered", "auth_error", "killed") or not sid:
+            self.note(job.id, job.title, f"{len(msgs)} held message(s) not sent ({RESULT_WORDS.get(result, result).lower()}). Send it again from the job.")
+            return
+        try:
+            self.continue_job(job.id, "\n\n".join(msgs))
+        except ValueError as e:
+            self.note(job.id, job.title, f"Held message not sent: {e}")
+
+    # ---- reading for the page
+    def read_log(self, job_id: str, offset: int = 0, limit: int = 2_000_000) -> dict:
+        """Log records from byte `offset` on (whole lines only)."""
+        p = self.log_path(job_id) if SESSION_RE.match(job_id or "") else None
+        if not p or not p.exists():
+            return {"records": [], "next": 0, "size": 0}
+        with p.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            offset = max(0, min(int(offset), size))
+            f.seek(offset)
+            data = f.read(limit)
+        end = data.rfind(b"\n") + 1
+        records = []
+        for line in data[:end].splitlines():
+            try:
+                records.append(json.loads(line))
+            except ValueError:
+                continue
+        return {"records": records, "next": offset + end, "size": size}
+
+    def handover(self, job_id: str) -> str:
+        """Plain text another session can pick up from."""
+        run = self.running.get(job_id)
+        info = self.job_info(job_id)
+        if not run and not info:
+            raise ValueError("no job with that id")
+        live = StreamState()
+        for rec in self.read_log(job_id, 0, 50_000_000)["records"]:
+            ev = rec.get("e")
+            if isinstance(ev, dict):
+                live.feed(ev, rec.get("t") or 0)
+        if run:
+            title, brief, sid = run.job.title, run.brief or run.job.body, run.live.session_id
+            where = "Still running. Latest step: " + (run.live.steps[-1][1] if run.live.steps else "starting")
+        else:
+            m = info["meta"]
+            title, brief, sid = m.get("title", job_id), self.original_brief(job_id, info), m.get("session_id", "")
+            where = (m.get("reason") or RESULT_WORDS.get(m.get("result", ""), m.get("result", ""))) + (
+                ". Last step: " + live.steps[-1][1] if live.steps else ""
+            )
+        out = [f"Hand-over: {title} (Sidecar job {job_id})", "", "## Brief", "", brief.strip() or "(none)", "", "## Where it stopped", "", where, ""]
+        out += ["## Its last messages", ""] + ([f"- {_short(t, 600)}" for t in live.texts[-3:]] or ["(none)"]) + [""]
+        out += ["## Files it touched (from its Edit and Write calls)", ""] + ([f"- {p}" for p in live.files] or ["(none recorded)"])
+        out += ["", "Files changed by shell commands are not in this list.", ""]
+        out += ["## Session", "", f"Claude session id: {sid or '(none: Retry starts over)'}"]
+        if sid:
+            out.append(f"Continue it with: claude --resume {sid}")
+        out += [f"Full log: {self.log_path(job_id)}", ""]
+        return self.redact("\n".join(out))
+
+    def jobs(self, limit: int = 80) -> list[dict]:
+        """Finished and failed jobs, newest first, from their reports' front matter."""
+        files = [p for d in ("done", "failed") for p in self.dirs[d].glob("*.md")]
+        files.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
+        out = []
+        for p in files[:limit]:
+            try:
+                with p.open(encoding="utf-8", errors="replace") as f:
+                    head = f.read(4096)
+            except OSError:
+                continue
+            meta = split_report(head)[0]
+            result = meta.get("result", "")
+            out.append(
+                {
+                    "id": p.stem,
+                    "title": self.redact(meta.get("title", p.stem)),
+                    "model": meta.get("model", ""),
+                    "result": result,
+                    "reason": meta.get("reason") or RESULT_WORDS.get(result, result),
+                    "cost": meta.get("cost_usd", ""),
+                    "session_id": meta.get("session_id", ""),
+                    "finished": meta.get("finished", ""),
+                    "ok": p.parent.name == "done",
+                    "held": self.held(p.stem),
+                }
+            )
+        return out
+
+    def usage(self) -> dict:
+        rows = read_ledger(self.ledger)
+        since = self.state["count_since"]
+        by_model: dict[str, float] = {}
+        by_day: dict[str, float] = {}
+        for r in rows:
+            try:
+                c = float(r["cost_usd"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not (math.isfinite(c) and c >= 0):
+                continue
+            if since and str(r.get("time", "")) < since:
+                continue  # the page's figures all count from the same moment as the main figure
+            by_day[str(r.get("time", ""))[:10]] = by_day.get(str(r.get("time", ""))[:10], 0.0) + c
+            by_model[r.get("model") or "?"] = by_model.get(r.get("model") or "?", 0.0) + c
+        per_job: dict[str, dict] = {}
+        tokens = dict.fromkeys(TOKEN_KEYS, 0)
+        try:
+            lines = self.usage_file.read_text(encoding="utf-8").splitlines() if self.usage_file.exists() else []
+        except OSError:
+            lines = []
+        for line in lines:
+            try:
+                u = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(u, dict) or (since and str(u.get("time", "")) < since):
+                continue
+            j = per_job.setdefault(str(u.get("id")), {"id": u.get("id"), "title": u.get("title"), "model": u.get("model"), "cost": 0.0, "tokens": 0, "worst_case": False, "runs": 0})
+            j["cost"] += float(u.get("cost") or 0)
+            j["runs"] += 1
+            j["worst_case"] = j["worst_case"] or u.get("priced") is False
+            for k in tokens:
+                v = (u.get("tokens") or {}).get(k, 0)
+                if _finite_number(v):
+                    tokens[k] += int(v)
+                    j["tokens"] += int(v)
+        days = sorted(by_day.items())[-21:]
+        return {
+            "since": since,
+            "by_model": sorted(({"model": k, "cost": round(v, 4)} for k, v in by_model.items()), key=lambda x: -x["cost"]),
+            "by_day": [{"day": d, "cost": round(c, 4)} for d, c in days],
+            "per_job": sorted(per_job.values(), key=lambda x: -x["cost"])[:40],
+            "tokens": tokens,
+            "counted": round(sum(by_model.values()), 4),
+            "ledger_all_time": ledger_total(self.ledger),
+        }
+
+    def status_word(self) -> str:
+        if self.alert:
+            return "bad key"
+        if self.state["cap"] is None or not self.api_key:
+            return "needs setup"
+        if not self.started:
+            return "ready"
+        if self.cap_reached:
+            return "cap reached"
+        if self.waiting_room:
+            return "waiting for room"
+        if self.stopping:
+            return "stopping"
+        if self.paused:
+            return "paused"
+        return "running"
+
+    def page_state(self) -> dict:
+        """Everything the page shows. Never holds the key."""
+        now = time.time()
+        workers = []
+        live_total = 0.0
+        for r in list(self.running.values()):
+            live = r.live
+            cost, how = self.run_cost(r)
+            if not r.charged:
+                live_total += cost
+            agents = live.agent_rows()
+            for a in agents:
+                if a.get("cost") is not None:
+                    a["cost"] = round(a["cost"], 4)
+            workers.append(
+                {
+                    "id": r.job.id,
+                    "title": self.redact(r.job.title),
+                    "model": live.model or r.job.model,
+                    "effort": r.job.effort,
+                    "lane": r.job.lane,
+                    "seconds": round(now - r.started),
+                    # Live cost so far: "counted" (tokens x list price, a running count) or
+                    # "worst_case" (a model with no listed price, counted at the worst-case price).
+                    "cost": round(cost, 4),
+                    "cost_source": how,
+                    "tokens": live.tokens(),
+                    "agents": agents,
+                    "steps": [{"t": t, "text": self.redact(s)} for t, s in live.steps[-8:]],
+                    "session_id": live.session_id,
+                    "continued": bool(r.job.resume),
+                    "held": self.held(r.job.id),
+                    "stopping": r.killed,
+                }
+            )
+        queued = []
+        for f in self.queued_files():
+            try:
+                j = parse_job(f.read_text(encoding="utf-8", errors="replace"), f.stem, self.cfg)
+                queued.append({"id": f.stem, "title": self.redact(j.title), "model": j.model, "lane": j.lane, "continue": bool(j.resume)})
+            except (JobError, OSError):
+                queued.append({"id": f.stem, "title": self.redact(f.stem), "model": "?", "lane": "?", "continue": False})
+        jobs = self.jobs()
+        cap = self.state["cap"]
+        return {
+            "status": self.status_word(),
+            "blocked": self.blocked_reason(),
+            "key_saved": bool(self.api_key),
+            "cap": cap,
+            "parallel": self.state["parallel"],
+            "spent": round(self.spent, 4),
+            "live": round(live_total, 4),
+            "headroom": round(float(cap) - self.spent - live_total, 4) if cap is not None else None,
+            "count_since": self.state["count_since"],
+            "legacy_state": bool(getattr(self, "legacy_state", False)),
+            "started": self.started,
+            "paused": self.paused,
+            "stopping": self.stopping,
+            "cap_reached": self.cap_reached,
+            "workers": workers,
+            "queued": queued,
+            "jobs": jobs,
+            "counts": {"queued": len(queued), "running": len(workers), "done": sum(1 for j in jobs if j["ok"]), "failed": sum(1 for j in jobs if not j["ok"])},
+            "activity": [dict(a) for a in list(self.activity)[-150:]][::-1],
+            "message": self.redact(self.message),
+            "alert": self.redact(self.alert),
+            "root": str(self.root),
+        }
+
+
+# ---------------------------------------------------------------- key vault
+
+
+class KeyVault:
+    """The API key in the system keyring (Windows Credential Manager, macOS Keychain, Secret
+    Service on Linux) through the `keyring` package. The key never goes into a file or a log.
+
+    `backend` is for tests only: an object with get_password / set_password / delete_password
+    (an in-memory fake), so a test never reads, writes or deletes the real entry."""
+
+    def __init__(self, service: str = KEYRING_SERVICE, user: str = KEYRING_USER, backend=None):
+        self.service = service
+        self.user = user
+        self._backend = backend
+
+    def _kr(self):
+        if self._backend is not None:
+            return self._backend
+        try:
+            import keyring  # type: ignore
+        except ImportError as e:
+            raise KeyVaultError("the `keyring` package is missing: run `pip install keyring`") from e
+        return keyring
+
+    def get(self) -> str | None:
+        try:
+            return self._kr().get_password(self.service, self.user) or None
+        except KeyVaultError:
+            raise
+        except Exception as e:
+            raise KeyVaultError(f"could not read the key from the system keyring ({type(e).__name__})") from None
+
+    def set(self, key: str) -> None:
+        try:
+            self._kr().set_password(self.service, self.user, key)
+        except KeyVaultError:
+            raise
+        except Exception as e:
+            raise KeyVaultError(f"could not save the key in the system keyring ({type(e).__name__})") from None
+
+    def delete(self) -> bool:
+        kr = self._kr()
+        try:
+            if not kr.get_password(self.service, self.user):
+                return False
+            kr.delete_password(self.service, self.user)
+            return True
+        except Exception as e:
+            raise KeyVaultError(f"could not delete the key from the system keyring ({type(e).__name__})") from None
+
+
+# ---------------------------------------------------------------- command line
+
+
+def _split_cmd(s: str) -> list[str]:
+    if os.name == "nt":
+        return [t.strip('"') for t in shlex.split(s, posix=False)]
+    return shlex.split(s)
+
+
+def _default_claude() -> list[str]:
+    return [shutil.which("claude") or "claude"]
+
+
+def dry_run(claude_cmd: list[str] | None) -> int:
+    """Run 3 sample jobs on the fake program in a temp folder, print the result, exit."""
+    cmd = claude_cmd or [sys.executable, str(HERE / "fake_claude.py")]
+    with tempfile.TemporaryDirectory(prefix="sidecar-dry-") as tmp:
+        project = Path(tmp)
+        w = Sidecar(root=project / STATE_DIR_NAME, repo=project, claude_cmd=cmd, api_key="sk-ant-dry-run-not-a-key", cap=50, cfg=Config())
+        samples = [
+            ("dry-1", "Sample job", "FAKE cost=0.12 sleep=1\nSample brief."),
+            ("dry-2", "Second sample job", "FAKE cost=0.30 sleep=1\nSample brief."),
+            ("dry-3", "Sample failing job", "FAKE cost=0.05 fail=1\nSample brief."),
+        ]
+        for jid, title, body in samples:
+            atomic_write(w.dirs["queue"] / f"{jid}.md", f"---\nmodel: sonnet\neffort: low\ntitle: {title}\n---\n{body}\n")
+        w.safe_tick()
+        end = time.time() + 30
+        while (w.running or w.queued_files()) and time.time() < end:
+            time.sleep(0.2)
+            w.safe_tick()
+        s = w.page_state()
+        print(f"Spent ${s['spent']:.4f} of cap ${s['cap']:.2f}")
+        for j in s["jobs"]:
+            m = re.match(r"\s*([0-9.]+)", str(j.get("cost") or "0"))
+            print(f"  {j.get('result', ''):<11} ${float(m.group(1)) if m else 0.0:7.4f}  {j.get('title', '')}")
+        w.kill_all()
+    return 0
+
+
+def _project_arg(s: str) -> Path:
+    p = Path(s).expanduser().resolve()
+    if not p.is_dir():
+        raise argparse.ArgumentTypeError(f"{s} is not a folder")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="sidecar",
+        description="Run queued job files as headless runs of the Claude Code program on your own API key, under one spend cap. "
+        "Opens a page on 127.0.0.1.",
+    )
+    ap.add_argument("--project", type=_project_arg, default=None, help="project folder the jobs work in (default: the current folder)")
+    ap.add_argument("--forget-key", action="store_true", help="delete the saved API key from the system keyring and exit")
+    ap.add_argument("--dry-run", action="store_true", help="run 3 sample jobs on a fake program in a temp folder, print the result, exit")
+    ap.add_argument("--claude-cmd", help="command used in place of `claude` (tests and --dry-run use a stub)")
+    ap.add_argument("--permission-mode", default=DEFAULT_PERMISSION_MODE, help=f"claude --permission-mode for jobs (default {DEFAULT_PERMISSION_MODE})")
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"page port on 127.0.0.1 (default {DEFAULT_PORT})")
+    ap.add_argument("--no-browser", action="store_true", help="do not open the browser")
+    args = ap.parse_args(argv)
+
+    claude_cmd = _split_cmd(args.claude_cmd) if args.claude_cmd else None
+    if args.dry_run:
+        return dry_run(claude_cmd)
+
+    vault = KeyVault()
+    if args.forget_key:
+        try:
+            print("Key removed from the system keyring." if vault.delete() else "No saved key found.")
+            return 0
+        except KeyVaultError as e:
+            print(f"Keyring error: {e}")
+            return 1
+    if not (1024 <= args.port <= 65535):
+        print("--port must be between 1024 and 65535")
+        return 2
+    project = args.project or Path.cwd().resolve()
+    try:
+        cfg = load_config(project)
+    except ConfigError as e:
+        print(f"{CONFIG_NAME}: {e}")
+        return 2
+    from . import server
+
+    return server.serve(
+        project=project,
+        root=project / STATE_DIR_NAME,
+        port=args.port,
+        vault=vault,
+        claude_cmd=claude_cmd or _default_claude(),
+        cfg=cfg,
+        permission_mode=args.permission_mode,
+        open_browser=not args.no_browser,
+    )
+
+
+
+if __name__ == "__main__":
+    sys.exit(main())
