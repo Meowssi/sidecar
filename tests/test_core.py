@@ -350,6 +350,7 @@ def test_restart_recovers_a_running_job_and_keeps_its_session(tmp_path):
     assert meta["result"] == "interrupted" and meta["session_id"] == sid
     assert "counted from tokens" in meta["cost_usd"]
     assert w2.spent == pytest.approx(sonnet_steps(1))
+    assert w2.state["key_spent"] == {"claude": w2.spent, "codex": 0}
     assert not list(w2.dirs["running"].iterdir())
     w2.continue_job("j")
     assert core.parse_job((w2.dirs["queue"] / "j.md").read_text(encoding="utf-8"), "j").resume == sid
@@ -671,6 +672,76 @@ def test_codex_usage_required_and_shared_limit(tmp_path):
     run_until_idle(w)
     assert w.job_info("bad")["meta"]["result"] == "fail"
     assert w.job_info("b")["meta"]["result"] == "pass"
+
+
+def test_key_caps_skip_only_exhausted_runner_and_survive_restart(tmp_path):
+    w = make(tmp_path, codex_cmd=FAKE_CODEX, openai_key=OPENAI)
+    w.set_key_cap("codex", 0.01)
+    drop(w, "x", codex_job())
+    run_until_idle(w)
+    assert w.key_room("codex") == pytest.approx(0.01 - CODEX_COST)
+    w = make(tmp_path, cap=None, codex_cmd=FAKE_CODEX, openai_key=OPENAI)
+    w.set_key("sk-test-replacement", "codex")
+    drop(w, "a", codex_job())
+    drop(w, "b", job_text())
+    wait_for(lambda: bool(w.job_info("b")), w)
+    state = w.page_state()
+    assert state["queued"][0]["key_limited"] and state["queued"][0]["id"] == "a"
+    assert state["providers"]["codex"]["used"] == pytest.approx(CODEX_COST)
+    assert state["providers"]["claude"]["used"] == pytest.approx(sonnet_steps(3))
+    assert not w.cap_reached
+    w.set_key_cap("codex", None)
+    run_until_idle(w)
+    assert w.spent == pytest.approx(2 * CODEX_COST + sonnet_steps(3))
+    assert w.job_info("a")["meta"]["result"] == "pass"
+
+
+def test_lower_key_cap_stops_only_its_running_jobs(tmp_path):
+    w = make(tmp_path, codex_cmd=FAKE_CODEX, openai_key=OPENAI)
+    w.set_key_cap("claude", 1.25)
+    drop(w, "c", job_text(body="FAKE steps=3 tokens=100000 sleep=12"))
+    drop(w, "x", codex_job("wait"))
+    try:
+        wait_for(lambda: w.live_cost("claude") > 0 and "x" in w.running, w)
+        assert w.running["c"].room == 1.25
+        assert w.page_state()["providers"]["claude"]["used"] > 0.1
+        w.set_key_cap("claude", 0.10)
+        assert w.running["c"].killed and not w.running["x"].killed
+        wait_for(lambda: "c" not in w.running, w)
+        meta = w.job_info("c")["meta"]
+        assert meta["result"] == "cap_lowered" and "Claude key" in meta["reason"]
+        assert not w.cap_reached and w.key_room("claude") <= 0
+        assert w.page_state()["providers"]["codex"]["used"] == 0
+    finally:
+        w.kill_all()
+
+
+def test_key_caps_backfill_existing_ledger_and_reset_with_project(tmp_path):
+    w = make(tmp_path, cap=3)
+    core.append_ledger(w.ledger, "c", "sonnet", 0.25, 1, "pass")
+    core.append_ledger(w.ledger, "x", "gpt-5.3-codex", 0.15, 1, "interrupted")
+    w = make(tmp_path, cap=None)
+    assert w.state["key_spent"] == {"claude": 0.25, "codex": 0.15}
+    w.set_key_cap("claude", 0.25)
+    assert w.key_room("claude") == 0
+    w.set_cap(5)
+    assert w.key_room("claude") == 0
+    w.set_cap(5, restart=True)
+    w = make(tmp_path, cap=None)
+    assert w.key_room("claude") == 0.25
+    assert w.state["key_spent"] == {"claude": 0, "codex": 0}
+    assert w.spent == 0 and core.ledger_total(w.ledger) == pytest.approx(0.40)
+
+
+def test_project_cap_still_constrains_keys(tmp_path):
+    w = make(tmp_path, cap=2)
+    w.set_key_cap("claude", 10)
+    drop(w, "c", job_text())
+    w.tick()
+    assert w.running["c"].room == 2
+    run_until_idle(w)
+    cmd = core.build_command(["claude"], core.parse_job(job_text()), room=1.239)
+    assert cmd[cmd.index("--max-budget-usd") + 1] == "1.23"
 
 
 def test_codex_config_protects_state_and_anchored_paths():

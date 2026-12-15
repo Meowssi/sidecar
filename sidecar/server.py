@@ -34,7 +34,7 @@ MAX_BODY = 64 * 1024
 TOKEN_HEADER = "X-Sidecar-Token"
 
 # Explicit allowlist for dashboard actions. Browsing only returns a path for confirmation.
-ACTIONS = ("project", "browse", "setup/key", "forget", "provider", "cap", "parallel",
+ACTIONS = ("project", "browse", "setup/key", "forget", "provider", "cap", "key_cap", "parallel",
            "start", "pause", "quit", "stop_job", "continue", "retry")
 
 
@@ -272,6 +272,11 @@ class App:
                     w.started = False
                 w.log(f"{provider.capitalize()} API key forgotten.")
                 return {"ok": True}
+            if name == "key_cap":
+                if "cap" not in body:
+                    raise ValueError("specify a key cap or null to remove it")
+                w.set_key_cap(body.get("provider"), body["cap"])
+                return {"ok": True, "message": "Key cap removed." if body["cap"] is None else "Key cap saved."}
             if name == "cap":
                 try:
                     cap = float(body.get("cap"))

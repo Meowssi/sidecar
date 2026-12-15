@@ -127,6 +127,25 @@ def test_setup_never_sends_the_key_back_and_start_needs_cap(live):
             assert KEY not in f.read_text(encoding="utf-8", errors="replace"), f
 
 
+def test_key_cap_controls_are_independent_and_validate(live):
+    app, _, _ = live
+
+    def change(body):
+        return req(app, "POST", "/api/key_cap", body)[0]
+
+    assert change({"provider": "codex", "cap": 2.75}) == 200
+    assert change({"provider": "claude", "cap": 5}) == 200
+    for bad in (0, -1, True, "2", 0.001, 1000001, [], float("inf"), float("nan")):
+        assert change({"provider": "codex", "cap": bad}) == 400
+    assert change({"provider": "codex"}) == 400
+    assert change({"provider": "unknown", "cap": None}) == 400
+    assert app.state()["providers"]["codex"]["cap"] == 2.75
+    assert change({"provider": "codex", "cap": None}) == 200
+    assert app.state()["providers"]["codex"]["cap"] is None
+    assert app.state()["providers"]["claude"]["cap"] == 5
+    assert app.state()["cap"] is None
+
+
 def test_state_carries_the_setup_message_and_sidecar_writes_nothing_outside_its_folder(live):
     app, _, tmp_path = live
     _, _, body = req(app, "GET", "/api/state")

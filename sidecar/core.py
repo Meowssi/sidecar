@@ -322,7 +322,7 @@ def readme_for_claude(cfg: Config | None = None) -> str:
         "## How to hand over work\n\n"
         "- Write one job file per job into `.sidecar/queue/<id>.md` (id: lowercase words and dashes), whole, in one step.\n"
         "- Jobs run only after the owner clicks Start on Sidecar's page; until then they wait in the queue.\n"
-        "- One spend cap, set on the page, covers every job. Codex usage arrives at turn end and may exceed the cap.\n"
+        "- The project spend cap covers every job. Each key can also have a cap. Codex usage arrives at turn end and may exceed either cap.\n"
         "- Each job starts fresh: put everything it needs in the brief (task, files, the one check that proves it).\n"
         f"{locations}"
         "- Jobs never commit or push. Review changes in the working folder listed in each report.\n"
@@ -358,7 +358,7 @@ def setup_prompt(repo: Path, root: Path, url: str) -> str:
         "Choose the provider, model and effort per job or use the defaults. "
         "Run independent jobs in parallel when useful. Keep working.\n\n"
         f"Follow {root / 'README-for-claude.md'} and write one file per job in {root / 'queue'}. "
-        "Jobs run only after I click Start and share my spend cap. "
+        "Jobs run only after I click Start. The project spend cap and any key caps apply. "
         f"Review results in {root / 'done'} and {root / 'failed'}. Don't touch anything else in .sidecar."
     )
 
@@ -528,7 +528,7 @@ def append_ledger(path: Path, job_id: str, model: str, cost: float, duration: fl
         w = csv.writer(f)
         if new:
             w.writerow(LEDGER_HEADER)
-        w.writerow([datetime.now().isoformat(timespec="seconds"), job_id, model, f"{cost:.4f}", f"{duration:.1f}", result])
+        w.writerow([datetime.now().isoformat(timespec="microseconds"), job_id, model, f"{cost:.6f}", f"{duration:.1f}", result])
 
 
 def read_ledger(path: Path) -> list[dict]:
@@ -539,9 +539,9 @@ def read_ledger(path: Path) -> list[dict]:
         return list(csv.DictReader(f))
 
 
-def ledger_total(path: Path, since: str | None = None) -> float:
-    """Sum of cost_usd; with `since` (an ISO time like the ledger's), only rows from then on."""
-    total = 0.0
+def ledger_by_provider(path: Path, since: str | None = None) -> dict[str, float]:
+    """The ledger records the requested model. Older Claude-only rows need no migration."""
+    totals = dict.fromkeys(PROVIDERS, 0.0)
     for row in read_ledger(path):
         if since and str(row.get("time") or "") < since:
             continue
@@ -550,8 +550,13 @@ def ledger_total(path: Path, since: str | None = None) -> float:
         except (KeyError, TypeError, ValueError):
             continue
         if math.isfinite(v) and v >= 0:
-            total += v
-    return round(total, 6)
+            provider = "codex" if row.get("model") in codex.MODELS else "claude"
+            totals[provider] += v
+    return {p: round(n, 6) for p, n in totals.items()}
+
+
+def ledger_total(path: Path, since: str | None = None) -> float:
+    return round(sum(ledger_by_provider(path, since).values()), 6)
 
 
 def read_tail(path: Path, limit: int = MAX_OUTPUT_BYTES) -> str:
@@ -639,7 +644,7 @@ def build_command(
         "--permission-prompts",
         "none",
         "--max-budget-usd",
-        f"{max(room, 0.01):.2f}",
+        f"{max(1, math.floor(room * 100 + 1e-9)) / 100:.2f}",
         *(["--settings", str(settings_path)] if settings_path else []),
         "--strict-mcp-config",
         "--allowedTools",
@@ -1254,6 +1259,7 @@ class Run:
     charged: bool = False  # its cost is in the ledger
     stopped_by_user: bool = False
     stopped_for_cap: bool = False  # the cap was lowered below what the running jobs hold
+    stopped_for_key_cap: bool = False
     codex_message: str = ""
     codex_thread: str = ""
     previous_usage: dict = field(default_factory=dict)
@@ -1350,11 +1356,14 @@ class Sidecar:
         self.state = self._load_state()
         if self.cap is not None:
             if self.state["cap"] is None:
-                self.state["count_since"] = datetime.now().isoformat(timespec="seconds")
+                self.state["count_since"] = datetime.now().isoformat(timespec="microseconds")
                 self.state["spent"] = 0.0
             self.state["cap"] = float(self.cap)
         if self.state["cap"] is not None:
-            self.state["spent"] = max(self.state["spent"], ledger_total(self.ledger, self.state["count_since"]))
+            recorded = ledger_by_provider(self.ledger, self.state["count_since"])
+            for p in PROVIDERS:
+                self.state["key_spent"][p] = max(self.state["key_spent"][p], recorded[p])
+            self.state["spent"] = max(self.state["spent"], round(sum(self.state["key_spent"].values()), 6))
         self.queue_empty_since: float | None = None
         self.job_settings = self.root / "job-settings.json"
         atomic_write(self.job_settings, json.dumps(JOB_SETTINGS) + "\n")
@@ -1386,6 +1395,8 @@ class Sidecar:
         if cap is not None and cap <= 0:
             cap = None
         since = raw.get("count_since")
+        key_caps = raw.get("key_caps") if isinstance(raw.get("key_caps"), dict) else {}
+        key_spent = raw.get("key_spent") if cap and isinstance(raw.get("key_spent"), dict) else {}
         par = raw.get("parallel")
         if not (isinstance(par, int) and not isinstance(par, bool) and 1 <= par <= MAX_PARALLEL):
             par = DEFAULT_PARALLEL
@@ -1393,12 +1404,14 @@ class Sidecar:
             "parallel": par,
             "provider": raw.get("provider") if raw.get("provider") in PROVIDERS else None,
             "cap": cap,
+            "key_caps": {p: _state_number(key_caps.get(p), None) for p in PROVIDERS},
+            "key_spent": {p: _state_number(key_spent.get(p), 0.0) for p in PROVIDERS},
             "count_since": since if isinstance(since, str) and cap is not None else None,
             "spent": _state_number(raw.get("spent"), 0.0) if cap is not None else 0.0,
         }
 
     def save_state(self) -> None:
-        keys = ("cap", "count_since", "spent", "parallel", "provider")
+        keys = ("cap", "count_since", "spent", "parallel", "provider", "key_caps", "key_spent")
         keep = {k: self.state.get(k) for k in keys}
         atomic_write(self.root / "state.json", json.dumps(keep, indent=2) + "\n")
 
@@ -1450,14 +1463,28 @@ class Sidecar:
             raise ValueError("the cap must be a number of dollars above 0")
         with self._lock:
             if restart or self.state["cap"] is None:
-                self.state["count_since"] = datetime.now().isoformat(timespec="seconds")
+                self.state["count_since"] = datetime.now().isoformat(timespec="microseconds")
                 self.state["spent"] = 0.0
+                self.state["key_spent"] = dict.fromkeys(PROVIDERS, 0.0)
             self.state["cap"] = float(cap)
             self.save_state()
         self.log(f"Spend cap set to ${cap:.2f}" + (", count restarted from $0" if restart else ""))
         # A running job is charged in the window it ends in, so the new cap must hold spent plus
         # what the running jobs have spent so far; if it does not, they are all stopped.
         self._cap_check()
+
+    def set_key_cap(self, provider: str, amount: float | None) -> None:
+        """A per-project limit on a provider slot. Rotating its key keeps the count."""
+        if provider not in PROVIDERS:
+            raise ValueError("provider must be claude or codex")
+        if amount is not None and not (isinstance(amount, (int, float)) and not isinstance(amount, bool)
+                                       and 0.01 <= amount <= 1_000_000 and amount == round(amount, 2)):
+            raise ValueError("enter a key cap between $0.01 and $1,000,000 with at most two decimal places")
+        with self._lock:
+            self.state["key_caps"][provider] = amount
+            self.save_state()
+            self._cap_check()
+        self.log(f"{provider.capitalize()} key cap " + ("removed." if amount is None else f"set to ${amount:.2f}."))
 
     def set_parallel(self, n) -> None:
         """Jobs at once: a total cap on running jobs across all lanes (lane limits still apply).
@@ -1527,9 +1554,11 @@ class Sidecar:
                 title, model, effort, lane, brief = job.title, job.model, job.effort, job.lane, (info.get("brief") or job.body)
             except JobError:
                 title, model, effort, lane, brief = f.stem, "?", "", "", body
-            provider = info.get("provider", "claude")
             cwd = info.get("worktree", self.repo)
             model, effort = info.get("model", model), info.get("effort", effort)
+            provider = info.get("provider")
+            if provider not in PROVIDERS:
+                provider = "codex" if model in codex.MODELS else "claude"
             if provider == "codex" and not (st.result or {}).get("modelUsage"):
                 how = "Codex usage was unavailable. Charges may be missing"
             out_tail = self.redact(read_tail(self.dirs["tmp"] / f"{f.stem}.out"))[-4000:]
@@ -1548,7 +1577,7 @@ class Sidecar:
             f.unlink()
             side.unlink(missing_ok=True)
             append_ledger(self.ledger, f.stem, model, cost, 0.0, "interrupted")
-            self.state["spent"] = round(self.state["spent"] + cost, 6)
+            self._add_spend(provider, cost)
             self.log(f"{f.stem}: left in running/ by an earlier run, moved to failed/, charged ${cost:.2f} ({how})")
 
     # ---- money
@@ -1563,9 +1592,21 @@ class Sidecar:
         cost, priced = run.live.job_cost()
         return cost, ("counted" if priced else "worst_case")
 
-    def live_cost(self) -> float:
+    def _add_spend(self, provider: str, cost: float) -> None:
+        self.state["spent"] = round(self.spent + cost, 6)
+        counts = self.state["key_spent"]
+        counts[provider] = round(counts[provider] + cost, 6)
+
+    def live_cost(self, provider: str | None = None) -> float:
         """What the running jobs have spent so far (not yet in self.spent)."""
-        return sum(self.run_cost(r)[0] for r in self.running.values() if not r.charged)
+        return sum(self.run_cost(r)[0] for r in self.running.values()
+                   if not r.charged and (provider is None or r.job.provider == provider))
+
+    def key_room(self, provider: str) -> float:
+        cap = self.state["key_caps"][provider]
+        if cap is None:
+            return math.inf
+        return round(cap - self.state["key_spent"][provider] - self.live_cost(provider), 6)
 
     def headroom(self) -> float:
         if self.state["cap"] is None:
@@ -1573,8 +1614,7 @@ class Sidecar:
         return float(self.state["cap"]) - self.spent - self.live_cost()
 
     def _cap_check(self) -> None:
-        """Hard cap: finished cost plus the running jobs' live cost. At the cap nothing new starts
-        and every running job is stopped (its session stays resumable)."""
+        """Stop all jobs at the project limit, or just the jobs using an exhausted key."""
         cap = self.state["cap"]
         if cap is None:
             self.cap_reached = False
@@ -1582,15 +1622,17 @@ class Sidecar:
         victims = []
         with self._lock:
             self.cap_reached = self.spent + self.live_cost() >= float(cap)
-            if self.cap_reached:
-                for run in self.running.values():
-                    if not run.killed:
-                        run.stopped_for_cap = True
-                        run.killed = True
-                        victims.append(run)
+            exhausted = {p for p in PROVIDERS if self.key_room(p) <= 0}
+            for run in self.running.values():
+                if not run.killed and (self.cap_reached or run.job.provider in exhausted):
+                    run.stopped_for_cap = True
+                    run.stopped_for_key_cap = not self.cap_reached
+                    run.killed = True
+                    victims.append(run)
         for run in victims:
             self._kill_run(run)
-            self.log(f"{run.job.id}: stopped, the spend cap was reached (Continue picks it up after you raise the cap)")
+            scope = run.job.provider + " key" if run.stopped_for_key_cap else "project"
+            self.log(f"{run.job.id}: stopped, the {scope} spend cap was reached")
 
     def blocked_reason(self) -> str:
         """Why no new job starts right now, in plain words ('' when jobs may start)."""
@@ -1702,7 +1744,10 @@ class Sidecar:
             else:
                 self.cap_reached = True
             return False
-        if self.worktree_block(job):
+        # A single key running out must not block jobs on the other key. The
+        # CLI accepts cents, so never round up a sub-cent remainder.
+        room = min(room, self.key_room(job.provider))
+        if room < 0.01 or self.worktree_block(job):
             return True
         if job.provider in self.cfg.worktrees:
             if any(r.job.provider == job.provider for r in self.running.values()):
@@ -2018,6 +2063,8 @@ class Sidecar:
             result = run.outcome if run.outcome in ("timeout", "killed", "error") else "fail"
         subtype = str((data or {}).get("subtype") or "")
         reason = RESULT_WORDS.get(result, result)
+        if result == "cap_lowered" and run.stopped_for_key_cap:
+            reason = f"Stopped at the {job.provider.capitalize()} key spend cap"
         if result == "fail" and job.provider == "codex" and codex.CREDIT_RESTRICTION in text:
             reason = codex.CREDIT_GUIDANCE
         elif result == "fail" and subtype in SUBTYPE_WORDS:
@@ -2069,11 +2116,11 @@ class Sidecar:
         with self._lock:
             append_ledger(self.ledger, job.id, job.model, cost, duration, result)
             run.charged = True
-            self.state["spent"] = round(self.spent + cost, 6)
+            self._add_spend(job.provider, cost)
             self.save_state()
         try:
             with self.usage_file.open("a", encoding="utf-8", newline="\n") as f:
-                rec = {"time": datetime.now().isoformat(timespec="seconds"), "id": job.id, "title": self.redact(job.title), "provider": job.provider, "model": job.model}
+                rec = {"time": datetime.now().isoformat(timespec="microseconds"), "id": job.id, "title": self.redact(job.title), "provider": job.provider, "model": job.model}
                 rec.update({"cost": round(cost, 6), "priced": priced, "cost_source": cost_source, "cost_note": cost_note, "result": result, "tokens": tokens, "agents": agents, "duration_s": round(duration, 1)})
                 f.write(json.dumps(rec) + "\n")
         except OSError:
@@ -2116,7 +2163,7 @@ class Sidecar:
             with self._lock:
                 append_ledger(self.ledger, job.id, job.model, cost, time.time() - run.started, "error")
                 run.charged = True
-                self.state["spent"] = round(self.spent + cost, 6)
+                self._add_spend(job.provider, cost)
                 self.save_state()
         self.finished.append(Finished(job.id, job.title, job.model, "error", cost))
         self.finished = self.finished[-8:]
@@ -2447,11 +2494,13 @@ class Sidecar:
         now = time.time()
         workers = []
         live_total = 0.0
+        key_live = dict.fromkeys(PROVIDERS, 0.0)
         for r in list(self.running.values()):
             live = r.live
             cost, how = self.run_cost(r)
             if not r.charged:
                 live_total += cost
+                key_live[r.job.provider] += cost
             agents = live.agent_rows()
             for a in agents:
                 if a.get("cost") is not None:
@@ -2479,11 +2528,20 @@ class Sidecar:
                     "stopping": r.killed,
                 }
             )
+        providers = {}
+        for p in PROVIDERS:
+            limit = self.state["key_caps"][p]
+            used = round(self.state["key_spent"][p] + key_live[p], 6)
+            left = round(limit - used, 6) if limit is not None else None
+            providers[p] = {"saved": bool(self.key_for(p)), "refused": p in self.refused,
+                            "cap": limit, "used": used, "remaining": left,
+                            "limited": left is not None and left < 0.01}
         queued = []
         for f in self.queued_files():
             try:
                 j = parse_job(f.read_text(encoding="utf-8", errors="replace"), f.stem, self.cfg, self.default_provider)
                 queued.append({"id": f.stem, "title": self.redact(j.title), "provider": j.provider,
+                               "key_limited": providers[j.provider]["limited"],
                                "blocked": self.provider_block(j.provider), "worktree": str(self.worktree(j.provider)),
                                "worktree_block": self.redact(self.worktree_block(j)), "model": j.model,
                                "lane": j.lane, "continue": bool(j.resume)})
@@ -2498,7 +2556,7 @@ class Sidecar:
             "key_saved": self.has_key(),
             "default_provider": self.default_provider,
             "worktrees": {p: str(folder) for p, folder in self.cfg.worktrees.items()},
-            "providers": {p: {"saved": bool(self.key_for(p)), "refused": p in self.refused} for p in PROVIDERS},
+            "providers": providers,
             "cap": cap,
             "parallel": self.state["parallel"],
             "spent": round(self.spent, 4),
@@ -2639,7 +2697,7 @@ def _project_arg(s: str) -> Path:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="sidecar",
-        description="Run queued job files as Claude Code or Codex sessions on your own API keys, under one spend cap. "
+        description="Run Claude Code or Codex jobs on your own API keys with project and optional key spend caps. "
         "Opens a page on 127.0.0.1.",
     )
     ap.add_argument("--project", type=_project_arg, default=None, help="select this project now (default: choose on the page)")

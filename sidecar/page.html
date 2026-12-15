@@ -4622,6 +4622,15 @@ dialog .actions {
         <button id="btnKey2">Replace</button>
       </form>
       <p class="muted" id="keyState"></p>
+      <div class="heading">
+        <label for="claudeCap">Anthropic cap ($)</label>
+        <button id="claudeRemoveCap" class="small-btn" hidden>Remove cap</button>
+      </div>
+      <form id="claudeCapForm" class="pair">
+        <input id="claudeCap" type="number" min="0.01" max="1000000" step="0.01" required placeholder="Project cap only">
+        <button>Set cap</button>
+      </form>
+      <p class="muted" id="claudeSpend"></p>
     </div>
 
     <div class="set">
@@ -4634,18 +4643,28 @@ dialog .actions {
         <button id="btnCodex">Save</button>
       </form>
       <p class="muted" id="codexState"></p>
+      <div class="heading">
+        <label for="codexCap">OpenAI cap ($)</label>
+        <button id="codexRemoveCap" class="small-btn" hidden>Remove cap</button>
+      </div>
+      <form id="codexCapForm" class="pair">
+        <input id="codexCap" type="number" min="0.01" max="1000000" step="0.01" required placeholder="Project cap only">
+        <button>Set cap</button>
+      </form>
+      <p class="muted" id="codexSpend"></p>
       <p class="muted">Codex reports cost after each turn. It can exceed the cap, and stopped turns may go uncounted.</p>
     </div>
 
     <div class="set">
-      <h4>Spend cap ($)</h4>
+      <h4>Project spend cap ($)</h4>
+      <p class="muted">Both keys share this total. Each optional key cap also applies within this project.</p>
       <form id="capForm2" class="pair">
         <input id="capIn2" type="number" min="1" step="1" aria-label="New spend cap in dollars">
         <button id="btnCap2">Change</button>
       </form>
       <label class="chk">
         <input type="checkbox" id="capRestart">
-        Count again from zero
+        Reset project and both key counts
       </label>
     </div>
 
@@ -4971,6 +4990,12 @@ function renderKeys(s) {
     $(forget).hidden = !info.saved;
     $(state).textContent = info.refused ? "Key refused. Replace to resume." :
       info.saved ? "Saved in your system keyring" : "No key saved";
+    fillCap(provider + "Cap", info.cap);
+    $(provider + "RemoveCap").hidden = info.cap == null;
+    const balance = info.cap == null ? "" : info.remaining <= 0 ? "Key cap reached" :
+      info.limited ? "Less than $0.01 left" : money(info.remaining) + " left on this key";
+    $(provider + "Spend").textContent = money(info.used) + " spent in this project" +
+      (balance ? " \u00b7 " + balance : "");
   }
 }
 
@@ -4983,7 +5008,7 @@ function fillCap(id, cap) {
   inp.value = cap == null ? "" : String(cap);
 }
 
-for (const id of ["capIn", "capIn2"]) {
+for (const id of ["capIn", "capIn2", "claudeCap", "codexCap"]) {
   $(id).addEventListener("input", () => { $(id).dataset.dirty = "1"; });
 }
 
@@ -5053,7 +5078,7 @@ function render() {
       id: q.id,
       title: q.title,
       provider: q.provider,
-      state: q.blocked ? "Needs key" : q.worktree_block ? "Needs worktree" : "Queued",
+      state: q.blocked ? "Needs key" : q.key_limited ? "Key cap" : q.worktree_block ? "Needs worktree" : "Queued",
       cost: ""
     });
   }
@@ -5232,7 +5257,9 @@ async function loadDetail() {
       ["Model", q.model],
       ["Lane", q.lane]
     ]);
-    if (q.blocked || q.worktree_block) b.appendChild(el("p", q.blocked || q.worktree_block, "muted"));
+    const limit = q.key_limited ? "Less than $0.01 remains on this key. Raise or remove its cap in Settings." : "";
+    const reason = q.blocked || limit || q.worktree_block;
+    if (reason) b.appendChild(el("p", reason, "muted"));
     return;
   }
 
@@ -5627,6 +5654,16 @@ onSubmit("keyForm", () => saveKey($("keyProvider").value, "keyIn"));
 
 for (const [provider, form, input, , forget] of keyForms) {
   onSubmit(form, () => saveKey(provider, input));
+  const cap = $(provider + "Cap");
+  async function setKeyCap(amount) {
+    if (await act("key_cap", { provider, cap: amount })) {
+      delete cap.dataset.dirty;
+      cap.blur();
+      fillCap(cap.id, amount);
+    }
+  }
+  onSubmit(provider + "CapForm", () => setKeyCap(cap.valueAsNumber));
+  $(provider + "RemoveCap").addEventListener("click", () => setKeyCap(null));
   $(forget).addEventListener("click", async () => {
     if (await confirmBox("Forget the " + runner(provider) + " key?", "Jobs for this runner will wait for a new key.", "Forget key")) {
       act("forget", { provider });
@@ -5645,7 +5682,8 @@ onSubmit("parForm", () => act("parallel", {
 }));
 
 onSubmit("capForm2", async () => {
-  await act("cap", { cap: $("capIn2").value, restart: $("capRestart").checked });
+  if (!await act("cap", { cap: $("capIn2").value, restart: $("capRestart").checked })) return;
+  $("capRestart").checked = false;
   delete $("capIn2").dataset.dirty;
   $("capIn2").blur();
 });

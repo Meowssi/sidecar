@@ -2,7 +2,7 @@
 <h1 align="center">Sidecar</h1>
 
 <p align="center">
-  Run Claude Code and Codex jobs together from a local page with one spend cap.
+  Run Claude Code and Codex jobs together from a local page with project and per-key spend caps.
 </p>
 
 <p align="center">
@@ -20,7 +20,7 @@
 
 - Give Claude Code and Codex separate jobs in the same project. Use either one or both.
 - See progress, reports and token costs together. Continue a conversation or retry from scratch.
-- Apply one spend cap to all reported usage. Codex reports at the end of a turn, so a turn can exceed the cap.
+- Set a project spend cap and optional limits for each key. Codex reports at the end of a turn, so a turn can exceed either limit.
 
 ## Quick start
 
@@ -50,8 +50,9 @@ beside **Start** before copying setup or running jobs.
 1. Select Anthropic or OpenAI and paste the corresponding key. Settings lets
    you add the other key. Each has a separate system keyring entry shared
    across projects on this account.
-2. Set a spend cap in dollars. In Settings, choose the default runner for this
-   project. A change applies to waiting jobs without a provider or model.
+2. Set a project spend cap in dollars. In Settings, you can also set separate
+   Anthropic and OpenAI caps and choose the default runner for this project.
+   A runner change applies to waiting jobs without a provider or model.
 3. Click **Get set up** and check that the copied project path matches your
    active coding session. Paste the message there. The session can decide
    what to delegate, which jobs to run in parallel and when to use defaults.
@@ -71,6 +72,20 @@ Launching Sidecar again on the same port opens the current dashboard and
 shows its project. You can keep it or switch. Passing `--project` selects a
 folder directly on a fresh launch. It never redirects a running dashboard.
 Pasting setup into a chat cannot switch the dashboard's project.
+
+### Spend caps
+
+Both runners share the project cap. For example, with a $20 project cap and
+a $5 OpenAI cap, after Codex spends $5 only Claude can use the remaining $15.
+Jobs need at least $1 left in the project and $0.01 left under any key cap to
+start. When a key hits its cap, Sidecar stops that runner's active jobs and
+holds its queued jobs. Raise or remove the cap in **Settings** to resume
+scheduling. Jobs keep their assigned runner.
+
+Each project tracks its own usage for the Anthropic and OpenAI key slots.
+Replacing a key or changing a cap keeps the count. To start fresh, check
+**Reset project and both key counts** when saving the project cap. This
+keeps the individual limits and the usage history.
 
 ### Run both at once
 

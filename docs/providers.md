@@ -49,10 +49,12 @@
   the page. Use API billing for both runners, without a subscription fallback.
 - Leave jobs for missing or refused keys queued with a visible reason.
   Other providers can keep running. Never reroute a job to another account.
-- Reuse global concurrency, lane limits, timeout, output checks and the spend
-  counter. Price Codex input, cached input and output separately. Codex reports
-  usage at turn completion. The shared cap can overshoot by in-flight turns,
-  and interrupted turns can lack usage. Show those limits to the operator.
+- Reuse global concurrency, lane limits, timeout, output checks and the project
+  spend cap. Optional key caps apply to each provider within the project. A key
+  at its cap stops only that runner. Price Codex input, cached input and output
+  separately. Codex reports usage at turn completion. In-flight turns can
+  exceed either cap and interrupted turns can lack usage. Show those limits
+  to the operator.
 - Use Codex's local permissions and an isolated configuration. Protect Sidecar
   state against writes. Windows restricted tokens still permit reads. Claude tool patterns and Codex sandbox
   rules have different semantics. Document those differences.
