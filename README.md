@@ -91,20 +91,28 @@ Sidecar keeps everything in `.sidecar/` inside the project and writes nothing ou
 
 ## Themes
 
-Five themes, each with a light and a dark mode. Open Settings (the gear button) and pick one. The sun and moon button switches light and dark. The screenshots use demo data.
+Ten themes, each with a light and a dark mode. Open Settings (the gear button) and pick one. The sun and moon button switches light and dark. The screenshots use demo data.
 
 <table>
   <tr>
-    <td align="center"><img alt="Apple theme, dark" src="docs/themes/apple-dark.png" width="440"><br>Apple, dark</td>
-    <td align="center"><img alt="Paper theme, dark" src="docs/themes/paper-dark.png" width="440"><br>Paper, dark</td>
+    <td align="center"><img alt="Apple, dark theme" src="docs/themes/apple-dark.png" width="440"><br>Apple, dark</td>
+    <td align="center"><img alt="Paper, dark theme" src="docs/themes/paper-dark.png" width="440"><br>Paper, dark</td>
   </tr>
   <tr>
-    <td align="center"><img alt="Terminal theme, dark" src="docs/themes/terminal-dark.png" width="440"><br>Terminal, dark</td>
-    <td align="center"><img alt="Graphite theme, light" src="docs/themes/graphite-light.png" width="440"><br>Graphite, light</td>
+    <td align="center"><img alt="Terminal, dark theme" src="docs/themes/terminal-dark.png" width="440"><br>Terminal, dark</td>
+    <td align="center"><img alt="Graphite, light theme" src="docs/themes/graphite-light.png" width="440"><br>Graphite, light</td>
   </tr>
   <tr>
-    <td align="center"><img alt="Pop theme, light" src="docs/themes/pop-light.png" width="440"><br>Pop, light</td>
-    <td></td>
+    <td align="center"><img alt="Pop, light theme" src="docs/themes/pop-light.png" width="440"><br>Pop, light</td>
+    <td align="center"><img alt="Nord, dark theme" src="docs/themes/nord-dark.png" width="440"><br>Nord, dark</td>
+  </tr>
+  <tr>
+    <td align="center"><img alt="Sunset, light theme" src="docs/themes/sunset-light.png" width="440"><br>Sunset, light</td>
+    <td align="center"><img alt="Forest, dark theme" src="docs/themes/forest-dark.png" width="440"><br>Forest, dark</td>
+  </tr>
+  <tr>
+    <td align="center"><img alt="Synthwave, dark theme" src="docs/themes/synthwave-dark.png" width="440"><br>Synthwave, dark</td>
+    <td align="center"><img alt="Mono Ink, light theme" src="docs/themes/mono-ink-light.png" width="440"><br>Mono Ink, light</td>
   </tr>
 </table>
 
