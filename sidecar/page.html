@@ -4644,6 +4644,7 @@ dialog .actions {
     <div class="set">
       <h4>Project</h4>
       <p class="muted" id="projword"></p>
+      <dl id="worktreePaths" hidden></dl>
     </div>
 
     <div class="set">
@@ -4959,6 +4960,9 @@ function render() {
   $("pauseWord").textContent = paused ? "Resume" : "Pause";
   $("btnPause").classList.toggle("primary", paused);
   $("projword").textContent = s.project || "";
+  const paths = Object.entries(s.worktrees);
+  $("worktreePaths").hidden = !paths.length;
+  if (paths.length) facts("worktreePaths", paths.map(([p, path]) => [runner(p) + " worktree", path]));
 
   if (document.activeElement !== $("parIn") && s.parallel != null) {
     $("parIn").value = String(s.parallel);
@@ -4983,7 +4987,7 @@ function render() {
       id: q.id,
       title: q.title,
       provider: q.provider,
-      state: q.blocked ? "Needs key" : "Queued",
+      state: q.blocked ? "Needs key" : q.worktree_block ? "Needs worktree" : "Queued",
       cost: ""
     });
   }
@@ -5088,14 +5092,14 @@ function actLine(a) {
   return (a.title && a.title !== "Sidecar" ? a.title + ": " : "") + a.text;
 }
 
-function showDetail(title, state, meta) {
+function showDetail(title, state, meta, worktree) {
   $("all").hidden = true;
   $("detailEmpty").hidden = true;
   $("detail").hidden = false;
   $("dTitle").textContent = title;
   $("dState").textContent = state;
   $("dState").dataset.state = state;
-  $("dMeta").textContent = meta;
+  $("dMeta").textContent = meta + (worktree && worktree !== S.project ? " \u00b7 " + worktree : "");
 }
 
 function elapsed(sec) {
@@ -5116,7 +5120,7 @@ function renderRunning() {
 
   if (!w) return;
 
-  showDetail(w.title, "Running", w.id + (w.session_id ? " \u00b7 Session " + w.session_id : ""));
+  showDetail(w.title, "Running", w.id + (w.session_id ? " \u00b7 Session " + w.session_id : ""), w.worktree);
 
   facts("dFacts", [
     ["Runner", runner(w.provider)],
@@ -5156,13 +5160,13 @@ async function loadDetail() {
   $("btnStopJob").hidden = true;
 
   if (q) {
-    showDetail(q.title, "Queued", q.id);
+    showDetail(q.title, "Queued", q.id, q.worktree);
     facts("dFacts", [
       ["Runner", q.provider ? runner(q.provider) : "-"],
       ["Model", q.model],
       ["Lane", q.lane]
     ]);
-    if (q.blocked) b.appendChild(el("p", q.blocked, "muted"));
+    if (q.blocked || q.worktree_block) b.appendChild(el("p", q.blocked || q.worktree_block, "muted"));
     return;
   }
 
@@ -5174,7 +5178,7 @@ async function loadDetail() {
     $("btnRetry").hidden = !r.meta.model;
     const j = S.jobs.find((x) => x.id === id);
     showDetail(r.meta.title || id, j && j.ok ? "Done" : "Failed",
-      id + (r.meta.session_id ? " \u00b7 Session " + r.meta.session_id : ""));
+      id + (r.meta.session_id ? " \u00b7 Session " + r.meta.session_id : ""), r.meta.worktree);
 
     facts("dFacts", [
       ["Runner", r.meta.result === "rejected" ? "-" : runner(r.meta.provider)],

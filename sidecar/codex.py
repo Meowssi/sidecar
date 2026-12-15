@@ -17,7 +17,7 @@ def command(executable: list[str], model: str, effort: str, resume: str) -> list
     ]
 
 
-def config(locked_paths: tuple[str, ...]) -> str:
+def config(locked_paths: tuple[str, ...], external_state: str = "") -> str:
     """Generate a fresh config for this job's private CODEX_HOME. No credentials here."""
     rules = {
         ".": "write", ".sidecar": "read" if os.name == "nt" else "deny", ".git": "read", ".claude": "read",
@@ -35,6 +35,11 @@ def config(locked_paths: tuple[str, ...]) -> str:
             rules.setdefault(pattern, "read")
         else:
             rules[pattern if path.startswith("/") else "**/" + pattern] = "deny"
+    # An adjacent checkout puts the controller outside :workspace_roots.
+    # Windows already limits everything outside this checkout to reads.
+    protect = ""
+    if external_state and os.name != "nt":
+        protect = f'{json.dumps(external_state, ensure_ascii=False)} = "deny"\n'
     return """approval_policy = "never"
 default_permissions = "sidecar"
 web_search = "disabled"
@@ -44,7 +49,7 @@ exclude = ["*KEY*", "*TOKEN*", "*SECRET*"]
 
 [permissions.sidecar.filesystem]
 ":root" = "read"
-
+""" + protect + """
 [permissions.sidecar.filesystem.":workspace_roots"]
 """ + "".join(f'{json.dumps(path)} = "{access}"\n' for path, access in rules.items())
 

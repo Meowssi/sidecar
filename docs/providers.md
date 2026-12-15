@@ -38,9 +38,9 @@
   and uses its exact session ID. Retry starts fresh on that provider. Treat
   reports predating this change as Claude. Switching providers mid-conversation
   requires a new job with a hand-over.
-- Processes share the project working tree. Give parallel jobs separate files
-  or use a one-slot lane for overlapping work. No automatic merging, worktrees
-  or synchronization between conversations.
+- Processes share the project working tree by default. When jobs might edit
+  the same files, [assign separate Git worktrees](../README.md#separate-git-worktrees)
+  or use a one-slot lane. Sidecar leaves changes in each job's checkout.
 
 ## Credentials, limits and failures
 
