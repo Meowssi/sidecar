@@ -89,6 +89,7 @@ _SHELL_DENIED = ("git commit *", "git push *")
 # Files a job must never change, whatever sidecar.toml says: git, Claude settings, every
 # CLAUDE.md, MCP config (it would start a program in the next job) and the rules file itself.
 _EDIT_DENIED = (
+    ".git",  # a file in a linked worktree
     ".git/**",
     ".claude/**",
     ".codex/**",
@@ -163,6 +164,7 @@ class Config:
     default_provider: str = "claude"
     codex_model: str = codex.MODELS[0]
     codex_effort: str = "medium"
+    worktrees: dict[str, Path] = field(default_factory=dict)  # validated, absolute provider checkouts
 
 
 def _rule_text(v, name: str) -> str:
@@ -182,7 +184,7 @@ def load_config(project: Path) -> Config:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
         raise ConfigError(f"{CONFIG_NAME} could not be read: {e}") from e
-    known = {"allowed_commands", "locked_paths", "lanes", "rules", "default_model", "default_effort", "default_provider", "codex_model", "codex_effort"}
+    known = {"allowed_commands", "locked_paths", "lanes", "rules", "default_model", "default_effort", "default_provider", "codex_model", "codex_effort", "worktrees"}
     extra = set(data) - known
     if extra:
         raise ConfigError(f"{CONFIG_NAME} has unknown settings: {', '.join(sorted(extra))}")
@@ -223,7 +225,60 @@ def load_config(project: Path) -> Config:
         if value not in choices:
             raise ConfigError(f"{name} must be one of {', '.join(choices)}")
         setattr(cfg, name, value)
+    cfg.worktrees = load_worktrees(Path(project), data.get("worktrees", {}))
     return cfg
+
+
+def git_roots(folder: Path) -> set[Path]:
+    """Read Git's registered checkout roots without inheriting repository or credential overrides."""
+    git = default_cli("git")
+    if not git:
+        raise ConfigError("[worktrees] requires git on PATH")
+    keep = {"PATH", "SYSTEMROOT", "WINDIR", "HOME", "USERPROFILE", "TEMP", "TMP", "LOCALAPPDATA"}
+    env = {k: v for k, v in os.environ.items() if k.upper() in keep}
+    try:
+        result = subprocess.run([*git, "worktree", "list", "--porcelain", "-z"], cwd=folder,
+                                env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ConfigError(f"Cannot verify Git worktrees in {folder}") from exc
+    return {Path(os.fsdecode(item[len(b"worktree "):])) for item in result.stdout.split(b"\0")
+            if item.startswith(b"worktree ")}
+
+
+def check_worktree(project: Path, target: Path) -> None:
+    # Revoked registrations, missing checkouts and replacement repositories must
+    # never cause a job to silently run in another directory.
+    roots = {project, target}
+    try:
+        present = target.resolve(strict=True) == target and (target / ".git").exists()
+    except (OSError, RuntimeError):
+        present = False
+    if not present or not roots <= git_roots(project):
+        raise ConfigError(f"Expected a linked Git worktree of {project} at {target}")
+    if not roots <= git_roots(target):
+        raise ConfigError(f"Worktree {target} no longer belongs to {project}")
+
+
+def load_worktrees(project: Path, settings: dict) -> dict[str, Path]:
+    if not isinstance(settings, dict) or any(p not in PROVIDERS for p in settings):
+        raise ConfigError("[worktrees] accepts only claude and codex paths")
+    if not settings:
+        return {}
+    project = project.resolve()
+    folders = {}
+    for provider, value in settings.items():
+        if not isinstance(value, str) or not value.strip() or any(c in value for c in "\r\n\0"):
+            raise ConfigError(f"worktrees.{provider} must be a folder path")
+        try:
+            target = (project / value).resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ConfigError(f"Cannot resolve worktrees.{provider}") from exc
+        for other in (project, *folders.values()):
+            if target == other or target in other.parents or other in target.parents:
+                raise ConfigError("[worktrees] requires separate, non-nested checkouts outside the project")
+        check_worktree(project, target)
+        folders[provider] = target
+    return folders
 
 
 def allowed_tools(cfg: Config | None = None) -> tuple:
@@ -257,6 +312,7 @@ def readme_for_claude(cfg: Config | None = None) -> str:
     """What a coding session working in this project needs to queue Sidecar jobs itself."""
     cfg = cfg or Config()
     lanes = ", ".join(f"`{name}` (up to {n} at once)" for name, n in cfg.lanes.items())
+    locations = "".join(f"- {p.capitalize()} runs in {folder}. Review its edits there.\n" for p, folder in cfg.worktrees.items())
     template = (HERE / "job_template.md").read_text(encoding="utf-8")
     return (
         "# Sidecar job queue (Claude Code and Codex)\n\n"
@@ -267,7 +323,8 @@ def readme_for_claude(cfg: Config | None = None) -> str:
         "- Jobs run only after the owner clicks Start on Sidecar's page; until then they wait in the queue.\n"
         "- One spend cap, set on the page, covers every job. Codex usage arrives at turn end and may exceed the cap.\n"
         "- Each job starts fresh: put everything it needs in the brief (task, files, the one check that proves it).\n"
-        "- Jobs never commit or push; changed files stay in the working tree for you or the owner to review.\n"
+        f"{locations}"
+        "- Jobs never commit or push. Review changes in the working folder listed in each report.\n"
         "- Do not edit anything else in `.sidecar/`.\n\n"
         "## Folders\n\n"
         "- `.sidecar/queue/`: job files waiting to start (you write these).\n"
@@ -276,7 +333,7 @@ def readme_for_claude(cfg: Config | None = None) -> str:
         "- `.sidecar/failed/<id>.md`: report of a job that stopped, was not done, or had a bad job file (the reason is at the top).\n\n"
         "## Job file format\n\n"
         "Front matter between `---` lines, then the brief. `title` is required. "
-        "Set `provider: claude` or `provider: codex` per job. Use distinct files for concurrent jobs. "
+        "Set `provider: claude` or `provider: codex` per job. Use distinct files when jobs share a checkout. "
         "A model implies its provider. Omit both to follow the runner selected in Settings. "
         f"Claude models: {', '.join(MODELS)} (default {cfg.default_model}, effort {cfg.default_effort}). "
         f"Codex models: {', '.join(codex.MODELS)} (default {cfg.codex_model}, effort {cfg.codex_effort}). "
@@ -294,7 +351,7 @@ def setup_prompt(repo: Path, root: Path, url: str) -> str:
     return (
         f"Sidecar is running for this project ({Path(repo)}) at {url}. "
         f"To delegate, write one job file per job into {root / 'queue'}, following {root / 'README-for-claude.md'}. "
-        "Use provider: claude or provider: codex for explicit routing. Give parallel jobs different files. "
+        "Use provider: claude or provider: codex for explicit routing. Give jobs sharing a checkout different files. "
         "Jobs run only after I click Start and share my spend cap. "
         f"Check {root / 'done'} and {root / 'failed'} for results. "
         "Don't touch anything else in .sidecar. "
@@ -336,6 +393,7 @@ class Job:
     resume: str = ""  # session id within this provider
     outputs: tuple = ()  # project-relative files the job promises to change (checked at the end)
     provider: str = "claude"
+    expected_worktree: str = ""  # a follow-up can require a folder, never select one
 
 
 FRONT_KEYS = ("provider", "model", "effort", "lane", "title", "timeout_min", "resume", "outputs")
@@ -416,6 +474,7 @@ def parse_job(text: str, job_id: str = "", cfg: Config | None = None, default_pr
     return Job(
         resume=resume,
         provider=provider,
+        expected_worktree=meta.get("expected_worktree", ""),
         id=job_id,
         model=model,
         effort=effort,
@@ -1156,6 +1215,7 @@ class Run:
     job: Job
     path: Path
     started: float
+    cwd: Path
     room: float  # room under the cap at start: only the program's silent --max-budget-usd stop
     proc: subprocess.Popen | None = None
     thread: threading.Thread | None = None
@@ -1249,7 +1309,8 @@ class Sidecar:
 
     def __post_init__(self):
         self.root = Path(self.root)
-        self.repo = Path(self.repo)
+        self.repo = Path(self.repo).resolve()
+        self.worktree_errors: dict[str, str] = {}
         if self.cfg is None:
             self.cfg = load_config(self.repo)
         self.dirs = {"root": self.root}
@@ -1442,12 +1503,13 @@ class Sidecar:
             except JobError:
                 title, model, effort, lane, brief = f.stem, "?", "", "", body
             provider = info.get("provider", "claude")
+            cwd = info.get("worktree", self.repo)
             model, effort = info.get("model", model), info.get("effort", effort)
             if provider == "codex" and not (st.result or {}).get("modelUsage"):
                 how = "Codex usage was unavailable. Charges may be missing"
             out_tail = self.redact(read_tail(self.dirs["tmp"] / f"{f.stem}.out"))[-4000:]
             report = (
-                f"---\nid: {f.stem}\ntitle: {title}\nprovider: {provider}\nmodel: {model}\neffort: {effort}\nlane: {lane}\nresult: interrupted\n"
+                f"---\nid: {f.stem}\ntitle: {title}\nprovider: {provider}\nworktree: {cwd}\nmodel: {model}\neffort: {effort}\nlane: {lane}\nresult: interrupted\n"
                 f"cost_usd: {cost:.4f} ({how}, Sidecar stopped mid-run)\nsession_id: {sid}\n"
                 f"finished: {datetime.now().isoformat(timespec='seconds')}\n---\n\n## Report\n\n"
                 f"Sidecar stopped while this job ran (crash or window closed). Charged ${cost:.4f} ({how}).\n"
@@ -1549,6 +1611,7 @@ class Sidecar:
         cap = self.state["cap"]
         self._cap_check()
         self.waiting_room = False
+        self.worktree_errors.clear()
         if cap is not None and self.has_key() and self.started and not (self.paused or self.stopping or self.cap_reached):
             for f in self.queued_files():
                 try:
@@ -1562,6 +1625,14 @@ class Sidecar:
         elif not empty:
             self.queue_empty_since = None
         self.auto_check()
+
+    def worktree(self, provider: str) -> Path:
+        return self.cfg.worktrees.get(provider, self.repo)
+
+    def worktree_block(self, job: Job) -> str:
+        if job.expected_worktree and Path(job.expected_worktree) != self.worktree(job.provider):
+            return f"This job requires its original checkout at {job.expected_worktree}. Restore the worktree setting."
+        return self.worktree_errors.get(job.provider, "")
 
     def _consider(self, f: Path) -> bool:
         """Start f if it may start. False means: start nothing more this tick."""
@@ -1593,6 +1664,16 @@ class Sidecar:
             else:
                 self.cap_reached = True
             return False
+        if self.worktree_block(job):
+            return True
+        if job.provider in self.cfg.worktrees:
+            if any(r.job.provider == job.provider for r in self.running.values()):
+                return True  # one writer per explicitly assigned checkout
+            try:
+                check_worktree(self.repo, self.worktree(job.provider))
+            except ConfigError as exc:
+                self.worktree_errors[job.provider] = str(exc)
+                return True
         # Claude receives the remaining room as a separate CLI safety stop.
         self._start(f, job, room)
         return True
@@ -1605,7 +1686,7 @@ class Sidecar:
         self.log(f"{f.stem}: rejected ({why})")
 
     def _save_run(self, job: Job, sid: str, brief: str) -> None:
-        data = {"session_id": sid, "brief": self.redact(brief), "provider": job.provider,
+        data = {"session_id": sid, "brief": self.redact(brief), "provider": job.provider, "worktree": str(self.worktree(job.provider)),
                 "model": job.model, "effort": job.effort}
         atomic_write(self._sidecar(job.id), json.dumps(data) + "\n")
 
@@ -1626,8 +1707,8 @@ class Sidecar:
         except OSError:
             side.unlink(missing_ok=True)
             raise
-        run = Run(job=job, path=path, started=time.time(), room=room, key=self.key_for(job.provider), brief=brief, history=history)
-        run.outputs_mtime = {p: _mtime(self.repo / p) for p in job.outputs}
+        run = Run(job=job, path=path, cwd=self.worktree(job.provider), started=time.time(), room=room, key=self.key_for(job.provider), brief=brief, history=history)
+        run.outputs_mtime = {p: _mtime(run.cwd / p) for p in job.outputs}
         run.live.session_id = job.resume
         try:
             if job.resume:
@@ -1767,17 +1848,22 @@ class Sidecar:
                     usage = home / f"usage-{job.resume}.json"
                     if usage.exists():
                         run.previous_usage = json.loads(usage.read_text(encoding="utf-8"))
-                atomic_write(home / "config.toml", codex.config(self.cfg.locked_paths))
+                external = str(self.root.resolve()) if run.cwd != self.repo else ""
+                atomic_write(home / "config.toml", codex.config(self.cfg.locked_paths, external))
                 cmd = codex.command(executable, job.model, job.effort, job.resume)
             else:
                 cmd = build_command(executable, job, run.room, self.permission_mode,
                                     settings_path=self.job_settings, cfg=self.cfg)
             env = child_env(run.key, job.provider, home)
+            if self.cfg.worktrees:
+                # A parent Git process may have exported a different working tree or index.
+                for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"):
+                    env.pop(name, None)
             raw["in"].write_bytes((job.body + job_rules(self.cfg, job.provider)).encode("utf-8"))
             extra = {} if os.name == "nt" else {"start_new_session": True}
             with raw["in"].open("rb") as fin, raw["out"].open("wb") as fout, raw["err"].open("wb") as ferr:
                 try:
-                    proc = subprocess.Popen(cmd, stdin=fin, stdout=fout, stderr=ferr, cwd=self.repo, env=env, **extra)
+                    proc = subprocess.Popen(cmd, stdin=fin, stdout=fout, stderr=ferr, cwd=run.cwd, env=env, **extra)
                 except OSError as e:
                     run.outcome, run.stderr = "error", f"could not start {job.provider}: {type(e).__name__}: {e.strerror or ''}"
                     return
@@ -1880,7 +1966,7 @@ class Sidecar:
             elif run.live.refused_edits:
                 not_done = f"file changes were refused ({', '.join(sorted(set(run.live.refused_edits)))})"
             else:
-                unchanged = [p for p, m in run.outputs_mtime.items() if _mtime(self.repo / p) == m]
+                unchanged = [p for p, m in run.outputs_mtime.items() if _mtime(run.cwd / p) == m]
                 if unchanged:
                     not_done = "these files it was to change are unchanged: " + ", ".join(unchanged)
         if auth:
@@ -1911,6 +1997,7 @@ class Sidecar:
             f"id: {job.id}",
             f"title: {job.title}",
             f"provider: {job.provider}",
+            f"worktree: {run.cwd}",
             f"model: {job.model}",
             f"effort: {job.effort}",
             f"lane: {job.lane}",
@@ -1976,7 +2063,7 @@ class Sidecar:
         note = "counted from tokens" if how == "counted" else "counted from tokens at the worst-case price"
         sid = run.live.session_id if SESSION_RE.match(run.live.session_id or "") else ""
         report = (
-            f"---\nid: {job.id}\ntitle: {job.title}\nprovider: {job.provider}\nmodel: {job.model}\neffort: {job.effort}\nlane: {job.lane}\n"
+            f"---\nid: {job.id}\ntitle: {job.title}\nprovider: {job.provider}\nworktree: {run.cwd}\nmodel: {job.model}\neffort: {job.effort}\nlane: {job.lane}\n"
             f"result: error\nreason: {RESULT_WORDS['error']}\n"
             f"cost_usd: {cost:.4f} ({note}, Sidecar failed writing the report)\nsession_id: {sid}\n"
             f"finished: {datetime.now().isoformat(timespec='seconds')}\n---\n\n"
@@ -2065,6 +2152,10 @@ class Sidecar:
         if dest.exists() or job_id in self.running:
             raise ValueError("that job is already queued or running")
         lines = ["---", f"provider: {meta['provider']}", f"model: {meta['model']}", f"effort: {meta['effort']}", f"lane: {meta['lane']}", f"title: {meta['title']}"]
+        original = Path(meta.get("worktree") or self.repo)
+        if original != self.worktree(meta["provider"]):
+            raise ValueError(f"This job used {original}. Restore its checkout or start a new job.")
+        lines.append(f"expected_worktree: {original}")
         if resume:
             lines.append(f"resume: {resume}")
         if not resume and meta.get("outputs"):
@@ -2078,6 +2169,7 @@ class Sidecar:
     def _job_meta(self, info: dict) -> dict:
         m = info["meta"]
         meta = {"model": m.get("model", ""), "effort": m.get("effort", ""), "lane": m.get("lane", ""), "title": m.get("title", "")}
+        meta["worktree"] = m.get("worktree")
         meta["timeout_min"] = m.get("timeout_min")
         meta["outputs"] = m.get("outputs")
         provider = meta["provider"] = m.get("provider", "claude")
@@ -2196,7 +2288,8 @@ class Sidecar:
         out += ["## Files it touched (from its Edit and Write calls)", ""] + ([f"- {p}" for p in live.files] or ["(none recorded)"])
         out += ["", "Files changed by shell commands are not in this list.", ""]
         provider = run.job.provider if run else info["meta"].get("provider", "claude")
-        out += ["## Session", "", f"{provider.capitalize()} session id: {sid or '(none: Retry starts over)'}"]
+        cwd = run.cwd if run else info["meta"].get("worktree", self.repo)
+        out += ["## Session", "", f"Working folder: {cwd}", f"{provider.capitalize()} session id: {sid or '(none: Retry starts over)'}"]
         if sid and provider == "codex":
             out.append(f"Continue in Sidecar with job ID {job_id}, provider: codex and resume: {sid}.")
         elif sid:
@@ -2329,6 +2422,7 @@ class Sidecar:
                     "id": r.job.id,
                     "title": self.redact(r.job.title),
                     "provider": r.job.provider,
+                    "worktree": str(r.cwd),
                     "model": live.model or r.job.model,
                     "effort": r.job.effort,
                     "lane": r.job.lane,
@@ -2350,7 +2444,10 @@ class Sidecar:
         for f in self.queued_files():
             try:
                 j = parse_job(f.read_text(encoding="utf-8", errors="replace"), f.stem, self.cfg, self.default_provider)
-                queued.append({"id": f.stem, "title": self.redact(j.title), "provider": j.provider, "blocked": self.provider_block(j.provider), "model": j.model, "lane": j.lane, "continue": bool(j.resume)})
+                queued.append({"id": f.stem, "title": self.redact(j.title), "provider": j.provider,
+                               "blocked": self.provider_block(j.provider), "worktree": str(self.worktree(j.provider)),
+                               "worktree_block": self.redact(self.worktree_block(j)), "model": j.model,
+                               "lane": j.lane, "continue": bool(j.resume)})
             except (JobError, OSError):
                 queued.append({"id": f.stem, "title": self.redact(f.stem), "model": "?", "lane": "?", "continue": False})
         active = set(self.running) | {j["id"] for j in queued}
@@ -2361,6 +2458,7 @@ class Sidecar:
             "blocked": self.blocked_reason(),
             "key_saved": self.has_key(),
             "default_provider": self.default_provider,
+            "worktrees": {p: str(folder) for p, folder in self.cfg.worktrees.items()},
             "providers": {p: {"saved": bool(self.key_for(p)), "refused": p in self.refused} for p in PROVIDERS},
             "cap": cap,
             "parallel": self.state["parallel"],

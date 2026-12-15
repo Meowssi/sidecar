@@ -33,3 +33,10 @@ default_effort = "medium"
 # Lanes: how many jobs may run at once in each lane (1 to 8). A job picks its lane with `lane:`.
 [lanes]
 main = 2
+
+# Optional. Assign existing sibling Git worktrees for independent edits.
+# Paths are relative to this project or absolute. Each mapped runner runs
+# one job at a time. Unmapped runners keep using the original project.
+# [worktrees]
+# claude = "../sidecar-claude"
+# codex = "../sidecar-codex"

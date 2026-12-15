@@ -668,3 +668,102 @@ def test_wrong_codex_thread_cannot_replace_session_usage(tmp_path):
     w.continue_job("x", "Continue on the original thread")
     run_until_idle(w)
     assert w.spent == pytest.approx(4 * CODEX_COST)
+
+
+@pytest.fixture
+def checkouts(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    claude = tmp_path / "claude edits"
+    codex = tmp_path / "codex edits"
+    roots = {project, claude, codex}
+    for folder in roots:
+        folder.mkdir()
+        (folder / ".git").touch()
+    monkeypatch.setattr(core, "git_roots", lambda cwd: roots if cwd in roots else set())
+    (project / "sidecar.toml").write_text('[worktrees]\nclaude = "../claude edits"\ncodex = "../codex edits"\n')
+    return project, claude, codex
+
+
+def test_worktree_validation(checkouts):
+    project, claude, codex = checkouts
+    assert core.load_config(project).worktrees == {"claude": claude, "codex": codex}
+    unrelated = project.parent / "unrelated"
+    unrelated.mkdir()
+    (unrelated / ".git").touch()
+    for settings in ([], {"other": "somewhere"}, {"claude": 1}, {"codex": "."}, {"codex": "nested"},
+                     {"claude": "../unrelated"}, {"codex": "../missing"},
+                     {"claude": str(codex), "codex": str(codex)}):
+        with pytest.raises(core.ConfigError):
+            core.load_worktrees(project, settings)
+
+
+def test_parallel_worktrees_same_output_and_shared_spend(checkouts, monkeypatch):
+    project, claude, codex = checkouts
+    # Simulate two agents editing the same relative path, each in its own checkout.
+    script = """
+import json, os, pathlib, sys, time
+sys.stdin.read()
+assert 'GIT_DIR' not in os.environ and 'GIT_WORK_TREE' not in os.environ
+codex = sys.argv[1] == 'exec'
+pathlib.Path("result.txt").write_text("codex" if codex else "claude")
+time.sleep(.2)
+if codex:
+    print(json.dumps(dict(type="thread.started", thread_id="thread-one")))
+    print(json.dumps(dict(type="item.completed", item=dict(type="agent_message", text="done"))))
+    print(json.dumps(dict(type="turn.completed", usage=dict(input_tokens=10000, output_tokens=1000))))
+else:
+    print(json.dumps(dict(type="result", result="done", session_id="claude-one",
+                         modelUsage=dict(sonnet=dict(inputTokens=10000, outputTokens=1000)))))
+"""
+    cmd = [sys.executable, "-c", script]
+    monkeypatch.setenv("GIT_DIR", "some-other-repo")
+    monkeypatch.setenv("GIT_WORK_TREE", str(project))
+    w = make(project, cfg=None, codex_cmd=cmd, openai_key=OPENAI)
+    w.claude_cmd = cmd
+    for runner in core.PROVIDERS:
+        drop(w, runner, f"---\nprovider: {runner}\ntitle: Edit\noutputs: result.txt\n---\nDo it.")
+    w.tick()
+    assert {j["worktree"] for j in w.page_state()["workers"]} == {str(codex), str(claude)}
+    run_until_idle(w)
+    assert not (project / "result.txt").exists()
+    for name, folder in w.cfg.worktrees.items():
+        assert (folder / "result.txt").read_text() == name
+        meta = w.job_info(name)["meta"]
+        assert meta["result"] == "pass" and meta["worktree"] == str(folder)
+        assert str(folder) in w.handover(name)
+        assert not (folder / core.STATE_DIR_NAME).exists()
+    assert w.spent == pytest.approx(0.012 + 0.030)
+    assert w.usage()["runs"] == 2
+
+
+def test_lost_checkout_keeps_job_queued_and_other_runner_works(checkouts):
+    project, _, codex = checkouts
+    w = make(project, cfg=None, codex_cmd=FAKE_CODEX, openai_key=OPENAI)
+    (codex / ".git").unlink()
+    drop(w, "a", codex_job())
+    drop(w, "b", job_text())
+    wait_for(lambda: bool(w.job_info("b")), w)
+    assert not w.running and w.page_state()["queued"][0]["worktree_block"]
+    (codex / ".git").touch()
+    run_until_idle(w)
+    assert w.job_info("a")["meta"]["worktree"] == str(codex)
+
+
+def test_worktree_serialization_and_followup_after_restart(checkouts):
+    project, _, codex = checkouts
+    w = make(project, cfg=None, codex_cmd=FAKE_CODEX, openai_key=OPENAI)
+    drop(w, "a", codex_job())
+    drop(w, "b", codex_job())
+    w.tick()
+    assert len(w.running) == 1 and len(w.queued_files()) == 1
+    run_until_idle(w)
+    w.continue_job("a", "Again")
+    other = make(project, codex_cmd=FAKE_CODEX, openai_key=OPENAI)
+    other.tick()
+    assert not other.running
+    assert str(codex) in other.page_state()["queued"][0]["worktree_block"]
+    with pytest.raises(ValueError, match="checkout"):
+        other.retry("b")
+    restored = make(project, cfg=None, codex_cmd=FAKE_CODEX, openai_key=OPENAI)
+    run_until_idle(restored)
+    assert restored.job_info("a")["meta"]["continued"] == "yes"

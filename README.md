@@ -59,8 +59,9 @@ Windows or `sidecar.sh` on macOS and Linux to launch in the current folder.
 Use [these two example jobs](docs/providers.md) with different filenames
 under `.sidecar/queue/`. Put `provider: claude` in one job's front matter
 and `provider: codex` in the other. Keep at least two slots free in **Jobs at
-once** and in the lane. Both processes edit the same working tree. Assign
-different files or serialize overlapping jobs in a one-slot lane.
+once** and in the lane. By default both processes edit the same working tree.
+Assign different files, serialize overlapping jobs in a one-slot lane, or
+[use separate Git worktrees](#separate-git-worktrees).
 
 | Provider | Models | Effort |
 | --- | --- | --- |
@@ -81,6 +82,42 @@ providers, copy a hand-over into a new job.
 | Remove the Anthropic key | `python -m sidecar --forget-key` |
 | Remove the OpenAI key | `python -m sidecar --forget-key codex` |
 
+### Separate Git worktrees
+
+When both runners need to edit the same files, give them separate checkouts.
+Keep one Sidecar instance in the original project. It owns the queue, rules,
+keys, reports and spend cap.
+
+For example, from the project root, create two sibling worktrees from the
+current commit. Uncommitted changes and ignored files stay in the original
+folder. Prepare dependencies separately in each checkout.
+
+```sh
+git worktree add -b sidecar-claude ../sidecar-claude HEAD
+git worktree add -b sidecar-codex ../sidecar-codex HEAD
+```
+
+Add this section to the original project's `sidecar.toml` and restart
+Sidecar. Existing worktrees and absolute paths also work.
+
+```toml
+[worktrees]
+claude = "../sidecar-claude"
+codex = "../sidecar-codex"
+```
+
+- A runner without an entry stays in the original folder. Each explicitly
+  assigned checkout runs one job at a time. Global and lane limits still apply.
+- Use separate, non-nested worktrees of the same repository. Sidecar checks
+  paths at startup and before dispatch. If a checkout disappears after startup,
+  new jobs for that runner wait.
+- Check the folder in Settings or the job report. Continue and Retry from the
+  page require the original folder. Keep its branch checked out until you
+  finish the session.
+- Review and integrate changes yourself. Sidecar never creates or removes
+  worktrees, commits changes, or merges branches. Git metadata, local services
+  and ports remain shared.
+
 ### Hand it to an AI agent
 
 Paste this into Claude Code or any coding agent:
@@ -99,7 +136,7 @@ Agents working on the code itself should read [AGENTS.md](AGENTS.md) first.
   `sidecar/job_template.md`.
 - **One job, one run.** Sidecar starts the chosen CLI once per job, in the background.
   Reports land in `.sidecar/done/` or `.sidecar/failed/`. Jobs never commit or push: changes
-  stay in your working tree for you to review.
+  stay in the job's working tree for you to review.
 - **Jobs at once.** Settings has a "Jobs at once" number (1 to 10, default 3). It caps how
   many jobs run together. Each new start checks the room left under the cap first.
 - **Pause.** Running jobs finish; no new ones start. The button then reads **Resume**.
