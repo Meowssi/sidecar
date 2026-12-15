@@ -62,7 +62,7 @@ def req(app, method, path, body=None, host=None, token=True, origin=True, ctype=
     c = http.client.HTTPConnection("127.0.0.1", app.port, timeout=5)
     h = {"Host": host or f"127.0.0.1:{app.port}"}
     if token:
-        h[server.TOKEN_HEADER] = app.token
+        h[server.TOKEN_HEADER] = app.token if token is True else token
     if origin is True and method == "POST":
         h["Origin"] = f"http://{h['Host']}"
     elif isinstance(origin, str):
@@ -157,6 +157,103 @@ def test_second_start_opens_the_running_one(live):
     rc = server.serve(project=tmp_path, port=0, vault=test_vault(), claude_cmd=FAKE, cfg=core.Config(), open_browser=False)
     assert rc == 0  # found the running Sidecar; did not start another
     assert server.InstanceLock(tmp_path / core.STATE_DIR_NAME).running_port() == app.port
+
+
+def test_launcher_waits_for_project_without_opening_folder_or_keys(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    calls = []
+    vault = test_vault()
+    monkeypatch.setattr(vault._backend, "get_password", lambda *args: calls.append(True))
+    monkeypatch.setattr(core, "KeyVault", lambda: vault)
+    monkeypatch.setattr(server, "serve", lambda **kwargs: kwargs["project"])
+    assert core.main(["--no-browser"]) is None
+    assert core.main(["--project", str(tmp_path)]) == tmp_path
+    app = server.App(vault, 12345, FAKE, None, core.DEFAULT_PERMISSION_MODE)
+    assert not app.state()["project"] and not app.state()["setup_prompt"]
+    with pytest.raises(ValueError, match="Choose a project"):
+        app.act("start", {})
+    monkeypatch.setattr(server, "browse_folder", lambda: str(tmp_path))
+    assert app.act("browse", {}) == {"path": str(tmp_path)}
+    assert not calls and not list(tmp_path.iterdir())
+
+
+def test_same_port_relaunch_preserves_project(live, monkeypatch):
+    app, _, folder = live
+    other = folder / "other"
+    other.mkdir()
+    opened = []
+    monkeypatch.setattr(server.webbrowser, "open", opened.append)
+    before = app.token
+    for requested in (None, other, folder):
+        assert server.serve(project=requested, port=app.port, vault=test_vault(), claude_cmd=FAKE) == 0
+    assert opened == [f"http://127.0.0.1:{app.port}/#relaunch"] * 3
+    assert app.token == before and app.w.repo == folder
+    assert not list(other.iterdir())
+
+
+def test_switch_isolates_projects_and_revokes_old_pages(live):
+    app, _, first = live
+    second = first / "second project"
+    second.mkdir()
+    (second / "sidecar.toml").write_text('default_provider = "codex"\n')
+    app.act("setup/key", {"key": KEY})
+    app.act("cap", {"cap": 8})
+    app.act("start", {})
+    app.act("pause", {})
+    core.atomic_write(app.w.dirs["queue"] / "one.md", "---\ntitle: One\n---\nTest")
+    old = app.token
+    assert req(app, "POST", "/api/project", {"path": str(second)})[0] == 200
+    state = app.state()
+    assert state["project"] == str(second) and str(second / core.STATE_DIR_NAME / "queue") in state["setup_prompt"]
+    assert not state["started"] and not state["queued"] and state["cap"] is None
+    assert state["default_provider"] == "codex"
+    assert req(app, "GET", "/api/state", token=old)[0] == 403
+    assert req(app, "POST", "/api/cap", {"cap": 50}, token=old)[0] == 403
+    app.act("cap", {"cap": 3})
+    assert req(app, "POST", "/api/start", {}, token=old)[0] == 403
+    assert not app.state()["started"]
+    app.act("project", {"path": str(first)})
+    state = app.state()
+    assert not state["started"] and state["cap"] == 8
+    assert [j["id"] for j in state["queued"]] == ["one"]
+    assert app.token != old
+
+
+def test_bad_or_busy_project_preserves_active_dashboard(live):
+    app, _, first = live
+    other = first / "other"
+    other.mkdir()
+    before = app.token
+    for path in (None, [], "", ".", str(first / "absent"), str(app.w.root), "bad\x00path"):
+        assert req(app, "POST", "/api/project", {"path": path})[0] == 400
+    lock = server.InstanceLock(other / core.STATE_DIR_NAME)
+    assert lock.acquire()
+    try:
+        assert req(app, "POST", "/api/project", {"path": str(other)})[0] == 400
+    finally:
+        lock.release()
+    (other / "sidecar.toml").write_text("broken = true")
+    assert req(app, "POST", "/api/project", {"path": str(other)})[0] == 400
+    assert lock.acquire()
+    lock.release()
+    assert app.w.repo == first and app.token == before
+
+
+def test_switch_does_not_interrupt_in_flight_job(live):
+    app, _, first = live
+    other = first / "other"
+    other.mkdir()
+    with app.lock:
+        app.act("setup/key", {"key": KEY})
+        app.act("cap", {"cap": 10})
+        core.atomic_write(app.w.dirs["queue"] / "job.md", "---\ntitle: Busy\n---\nFAKE steps=2 sleep=8")
+        app.act("start", {})
+        app.w.tick()
+        app.act("pause", {})
+    status, _, data = req(app, "POST", "/api/project", {"path": str(other)})
+    assert status == 400 and "running jobs" in json.loads(data)["error"]
+    assert app.w.repo == first and not app.w.running["job"].killed
+    assert not list(other.iterdir())
 
 
 def test_instance_lock_is_exclusive(tmp_path):

@@ -1476,7 +1476,7 @@ header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: clamp(20px, 3.5vw, 68px);
+  gap: clamp(14px, 2vw, 36px);
   padding: var(--s6) var(--margin);
   background: var(--header);
   border-bottom: 1px solid var(--line);
@@ -1568,6 +1568,26 @@ header {
 .bar rect.bad { fill: var(--meter-bad); }
 
 .actions { flex: none; gap: var(--s1); }
+.project-choice {
+  flex: 2 1 18rem;
+  min-width: 9rem;
+  border-left: 1px solid var(--line);
+  padding-left: var(--s5);
+}
+.project-choice .heading { justify-content: flex-start; gap: var(--s3); }
+.project-choice .small-btn { color: var(--accent); }
+#activeFolder, #currentFolder, #launchFolder {
+  display: block;
+  overflow-wrap: anywhere;
+  font: var(--small)/1.4 var(--mono);
+  color: var(--text);
+}
+#dlgProject { width: min(40rem, calc(100vw - 48px)); }
+#dlgProject .pair { margin: var(--s2) 0 var(--s4); }
+#dlgProject .actions { margin-top: var(--s6); }
+#dlgProject p { margin-bottom: var(--s5); }
+#projectError { color: var(--failed); }
+#launchFolder { text-align: left; height: auto; white-space: normal; padding: var(--s2) 0; color: var(--accent); }
 #btnStart { margin-right: var(--s1); }
 
 #theme, #btnSettings {
@@ -4349,12 +4369,19 @@ dialog .actions {
     </svg>
   </div>
 
+  <div class="project-choice">
+    <div class="heading">
+      <strong>Project</strong>
+      <button id="btnProject" class="small-btn" aria-haspopup="dialog">Change project</button>
+    </div>
+    <span id="activeFolder" dir="ltr">No folder selected</span>
+  </div>
   <div class="actions">
-    <button id="btnStart" class="primary">
+    <button id="btnStart" class="primary" disabled>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6 4v16l13-8Z"/></svg>
       Start
     </button>
-    <button id="btnPause">
+    <button id="btnPause" disabled>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path stroke-width="4" d="M7 5v14M17 5v14"/></svg>
       <span id="pauseWord">Pause</span>
     </button>
@@ -4668,6 +4695,35 @@ dialog .actions {
   </div>
 </dialog>
 
+<dialog id="dlgProject" aria-labelledby="projectTitle">
+  <h2 id="projectTitle">Choose a project</h2>
+  <p id="projectHint">Choose the folder your coding session is working in. Each project keeps its own queue and spend limits.</p>
+  <p id="currentProject" hidden>Current project<strong id="currentFolder" dir="ltr"></strong></p>
+  <form id="projectForm">
+    <label for="projectPath">Project folder</label>
+    <div class="pair">
+      <input id="projectPath" autocomplete="off" spellcheck="false" required placeholder="Paste a full folder path" dir="ltr">
+      <button id="btnBrowse" type="button">Browse...</button>
+    </div>
+    <div id="launchChoice" hidden>
+      <span class="muted">Or select the launch folder</span>
+      <button id="launchFolder" type="button" dir="ltr"></button>
+    </div>
+    <p id="projectBusy" role="status" hidden>Pause and wait for running jobs to finish before switching projects.</p>
+    <p id="projectError" role="alert" hidden></p>
+    <div class="actions">
+      <button id="cancelProject" type="button">Cancel</button>
+      <button id="useProject" class="primary">Use project</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlgStale" aria-labelledby="staleTitle">
+  <h2 id="staleTitle">Reload Sidecar</h2>
+  <p>The project changed or Sidecar restarted. Reload to check the active folder before continuing.</p>
+  <div class="actions"><button class="primary" id="reloadProject">Reload</button></div>
+</dialog>
+
 <dialog id="dlgConfirm">
   <h2 id="cfTitle"></h2>
   <p id="cfText"></p>
@@ -4694,6 +4750,7 @@ async function api(path, body) {
   }
   const r = await fetch(path, opt);
   const data = await r.json().catch(() => ({}));
+  if (r.status === 403 && !$("dlgStale").open) $("dlgStale").showModal();
   if (!r.ok) throw new Error(data.error || ("error " + r.status));
   return data;
 }
@@ -4849,12 +4906,15 @@ function wasCopied() {
 }
 
 async function copySetup(noteId) {
-  const text = S && S.setup_prompt;
-
-  if (!text) {
-    say("Sidecar is not reachable yet.", true);
+  // Never put an old tab's cached queue path on the clipboard.
+  let text;
+  try {
+    text = (await api("/api/state")).setup_prompt;
+  } catch (e) {
+    say("Could not verify the active project. Try again.", true);
     return;
   }
+  if (!text) return;
 
   if (!(await copyText(text))) {
     say("Could not copy. Try again.", true);
@@ -4928,7 +4988,8 @@ function render() {
   const s = S;
   const st = $("status");
 
-  st.textContent = upper1(s.status);
+  const idle = s.status === "running" && !s.workers.length && !s.queued.length;
+  st.textContent = idle ? "Waiting for jobs" : upper1(s.status);
   st.dataset.state = STATE_WORD[s.status] || "";
 
   const live = (s.spent || 0) + (s.live || 0);
@@ -4960,6 +5021,7 @@ function render() {
   $("pauseWord").textContent = paused ? "Resume" : "Pause";
   $("btnPause").classList.toggle("primary", paused);
   $("projword").textContent = s.project || "";
+  $("activeFolder").textContent = s.project;
   const paths = Object.entries(s.worktrees);
   $("worktreePaths").hidden = !paths.length;
   if (paths.length) facts("worktreePaths", paths.map(([p, path]) => [runner(p) + " worktree", path]));
@@ -5419,10 +5481,73 @@ $("actToggle").addEventListener("click", () => {
   if (open) $("activity").scrollTop = $("activity").scrollHeight;
 });
 
+function chooseProject(relaunch) {
+  const active = S.project;
+  $("projectTitle").textContent = !active ? "Choose a project" :
+    relaunch ? "Sidecar is already open on port " + location.port : "Change project";
+  if (active) $("projectHint").textContent = "Keep this project or select another folder. " +
+    "Queues and spend limits stay with each project. Click Start after switching.";
+  $("currentProject").hidden = !active;
+  $("currentFolder").textContent = active || "";
+  $("launchChoice").hidden = !S.suggested;
+  $("launchFolder").textContent = S.suggested || "";
+  $("cancelProject").textContent = active ? "Keep current project" : "Quit";
+  $("projectPath").value = "";
+  $("projectError").hidden = true;
+  $("dlgProject").showModal();
+  $("projectPath").focus();
+}
+
+function projectError(message) {
+  $("projectError").textContent = message;
+  $("projectError").hidden = false;
+}
+
+$("btnProject").addEventListener("click", () => { if (S) chooseProject(false); });
+$("dlgProject").addEventListener("cancel", (e) => { if (!S.project) e.preventDefault(); });
+$("dlgStale").addEventListener("cancel", (e) => e.preventDefault());
+$("reloadProject").addEventListener("click", () => location.reload());
+$("cancelProject").addEventListener("click", async () => {
+  if (S.project) return $("dlgProject").close();
+  try {
+    await api("/api/quit", {});
+    $("projectForm").hidden = true;
+    $("projectTitle").textContent = "Sidecar stopped";
+    $("projectHint").textContent = "You can close this tab.";
+  } catch (e) { projectError(e.message); }
+});
+$("launchFolder").addEventListener("click", () => {
+  $("projectPath").value = S.suggested;
+  $("projectPath").focus();
+});
+$("btnBrowse").addEventListener("click", async () => {
+  $("btnBrowse").disabled = true;
+  try {
+    const result = await api("/api/browse", {});
+    if (result.path) $("projectPath").value = result.path;
+  } catch (e) { projectError(e.message); }
+  finally { $("btnBrowse").disabled = false; }
+});
+onSubmit("projectForm", async () => {
+  $("useProject").disabled = true;
+  try {
+    await api("/api/project", { path: $("projectPath").value });
+    location.reload();
+  } catch (e) {
+    projectError(e.message);
+    $("useProject").disabled = false;
+  }
+});
+
 async function refresh() {
   try {
     S = await api("/api/state");
-    render();
+    const relaunch = location.hash === "#relaunch";
+    if (relaunch) history.replaceState(null, "", location.pathname);
+    if (S.project) render();
+    else $("status").textContent = "Choose a project";
+    if ((!S.project || relaunch) && !$("dlgProject").open) chooseProject(relaunch);
+    $("projectBusy").hidden = !S.project || !S.workers.length;
   } catch (e) {
     $("status").textContent = "Not reachable";
     $("status").dataset.state = "Failed";

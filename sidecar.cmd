@@ -1,6 +1,5 @@
 @echo off
-rem Double-click to start Sidecar for the folder this file sits in and open its page.
-rem Pass --project <folder> to pick another folder. Put a copy of this file in your project folder.
+rem Double-click to choose a project on the page. Pass --project <folder> to select it now.
 setlocal
 cd /d "%~dp0"
 set "PYTHONPATH=%~dp0;%PYTHONPATH%"

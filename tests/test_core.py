@@ -401,6 +401,7 @@ def test_readme_for_claude_explains_format_folders_and_start(tmp_path):
 def test_setup_prompt_has_absolute_paths_and_the_rules(tmp_path):
     root = tmp_path / core.STATE_DIR_NAME
     text = core.setup_prompt(tmp_path, root, "http://127.0.0.1:7840")
+    assert text.startswith(f"Sidecar project: {tmp_path}\n")
     for must in ("http://127.0.0.1:7840", str(root / "queue"), str(root / "README-for-claude.md"), str(root / "done"), str(root / "failed")):
         assert must in text, must
     assert "only after I click Start" in text and "spend cap" in text and "anything else in .sidecar" in text

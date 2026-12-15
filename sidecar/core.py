@@ -351,10 +351,11 @@ def setup_prompt(repo: Path, root: Path, url: str) -> str:
     session. Absolute paths, so it works whatever folder that session started in."""
     root = Path(root)
     return (
-        f"Sidecar is running for {Path(repo)} at {url}. If this is the wrong project, skip delegation and tell me.\n\n"
+        f"Sidecar project: {Path(repo)}\nDashboard: {url}\n"
+        "Check the workspace first. If this is the wrong project, tell me and queue nothing.\n\n"
         "As you work, decide what to delegate to Sidecar without waiting for me to ask. "
         "Choose the provider, model and effort per job or use the defaults. "
-        "Run independent jobs in parallel when useful. Keep working while they run.\n\n"
+        "Run independent jobs in parallel when useful. Keep working.\n\n"
         f"Follow {root / 'README-for-claude.md'} and write one file per job in {root / 'queue'}. "
         "Jobs run only after I click Start and share my spend cap. "
         f"Review results in {root / 'done'} and {root / 'failed'}. Don't touch anything else in .sidecar."
@@ -2605,7 +2606,7 @@ def main(argv: list[str] | None = None) -> int:
         description="Run queued job files as Claude Code or Codex sessions on your own API keys, under one spend cap. "
         "Opens a page on 127.0.0.1.",
     )
-    ap.add_argument("--project", type=_project_arg, default=None, help="project folder the jobs work in (default: the current folder)")
+    ap.add_argument("--project", type=_project_arg, default=None, help="select this project now (default: choose on the page)")
     ap.add_argument("--forget-key", nargs="?", const="claude", choices=PROVIDERS, help="delete one saved API key (default Claude) and exit")
     ap.add_argument("--codex-cmd", help="command used in place of codex")
     ap.add_argument("--dry-run", action="store_true", help="run 3 sample jobs on a fake program in a temp folder, print the result, exit")
@@ -2630,22 +2631,14 @@ def main(argv: list[str] | None = None) -> int:
     if not (1024 <= args.port <= 65535):
         print("--port must be between 1024 and 65535")
         return 2
-    project = args.project or Path.cwd().resolve()
-    try:
-        cfg = load_config(project)
-    except ConfigError as e:
-        print(f"{CONFIG_NAME}: {e}")
-        return 2
     from . import server
 
     return server.serve(
-        project=project,
-        root=project / STATE_DIR_NAME,
+        project=args.project,
         port=args.port,
         vault=vault,
         codex_cmd=_split_cmd(args.codex_cmd) if args.codex_cmd else None,
         claude_cmd=claude_cmd or default_cli("claude"),
-        cfg=cfg,
         permission_mode=args.permission_mode,
         open_browser=not args.no_browser,
     )

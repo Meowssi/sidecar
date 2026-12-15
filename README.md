@@ -41,8 +41,11 @@ pip install .
 python -m sidecar
 ```
 
-Open http://127.0.0.1:7840. Sidecar opens it for you. Use `sidecar.cmd` on
-Windows or `sidecar.sh` on macOS and Linux to launch in the current folder.
+You can also double-click `sidecar.cmd` on Windows or run `sidecar.sh` on
+macOS and Linux. Sidecar opens http://127.0.0.1:7840. **Browse** or paste
+the full path to your coding session's folder, then click **Use project**.
+The launcher and the project can be on different drives. Check the folder
+beside **Start** before copying setup or running jobs.
 
 1. Select Anthropic or OpenAI and paste the corresponding key. Settings lets
    you add the other key. Each has a separate system keyring entry shared
@@ -55,6 +58,19 @@ Windows or `sidecar.sh` on macOS and Linux to launch in the current folder.
    You can also write job files yourself.
 4. Click **Start**. A missing or refused key holds jobs for that runner until
    you save a working key. Other jobs can proceed.
+
+### Change projects
+
+**Change project** beside **Start** switches folders on the same port.
+If jobs are running, click **Pause** and let them finish first. Waiting
+jobs, reports, project rules and spend caps stay with their original
+folder. Check the new project's cap, copy **Get set up** into the matching
+coding session and click **Start** when ready. Other tabs must reload.
+
+Launching Sidecar again on the same port opens the current dashboard and
+shows its project. You can keep it or switch. Passing `--project` selects a
+folder directly on a fresh launch. It never redirects a running dashboard.
+Pasting setup into a chat cannot switch the dashboard's project.
 
 ### Run both at once
 
