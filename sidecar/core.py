@@ -140,8 +140,8 @@ Sidecar job rules (added by Sidecar; they win over anything above):
 - Never access .sidecar/. Do not edit any AGENTS.md or CLAUDE.md, anything under .codex/, .claude/, .git/, .mcp.json, sidecar.toml or the .sidecar/ folder.
 - Never read, print or write any API key, and never print the whole environment.
 - Nobody can answer questions or permission prompts. If you are blocked, stop and say why.
-- If any part of the job is not done, start your final message with "Not done:" and say what is missing.
-- Your final message is your report: what you did, files changed, checks run with their result, what is not done.
+- If a required deliverable or check is incomplete, start your final message with "Not done:" and explain what is missing.
+- Otherwise start with "Done." Describe the work, files and checks. List excluded or forbidden work under "Out of scope".
 """
 
 _LANE_NAME_RE = re.compile(r"^[a-z0-9_-]{1,20}$")
@@ -433,15 +433,18 @@ def parse_job(text: str, job_id: str = "", cfg: Config | None = None, default_pr
     if end < 0:
         raise JobError("front matter is not closed with ---")
     meta: dict[str, str] = {}
-    for line in text[4:end].split("\n"):
+    for number, line in enumerate(text[4:end].split("\n"), start=2):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         k, sep, v = line.partition(":")
         if not sep:
-            raise JobError(f"bad front matter line: {line!r}")
+            raise JobError(f"missing colon on front matter line {number}")
         meta[k.strip().lower()] = v.strip().strip("'\"")
     body = text[end + 4 :].lstrip("-").lstrip("\n")
     model = meta.get("model", "").lower()
+    # Legacy queue files used this full name for the CLI's Sonnet alias.
+    if model == "claude-sonnet-5-5":
+        model = "sonnet"
     provider = meta.get("provider", "").lower()
     if not provider and model:
         provider = next((p for p in PROVIDERS if model in PROVIDER_MODELS[p]), "")
@@ -786,6 +789,15 @@ def split_report(text: str) -> tuple[dict, dict]:
                 if sep:
                     meta[k.strip()] = v.strip()
             body = text[end + 5 :]
+    if meta.get("result") == "rejected":
+        # Earlier rejections put the reason before an embedded copy of the
+        # submitted file. Never parse the job's own headings as report sections.
+        first = body.lstrip().partition("\n")[0]
+        if first.startswith("Bad job file: bad front matter line:"):
+            first = "Bad job file: missing colon in front matter"
+        if first.startswith("Bad job file: "):
+            meta.setdefault("reason", _short(first, 500))
+        return meta, {}
     sections: dict[str, str] = {}
     name, buf, seen = "", [], set()
     for line in body.split("\n"):
@@ -799,6 +811,10 @@ def split_report(text: str) -> tuple[dict, dict]:
             buf.append(line)
     if name:
         sections[name] = "\n".join(buf).strip()
+    if meta.get("provider") == "codex" and meta.get("result") == "fail":
+        # Old reports can be explained on read without rewriting their history.
+        if codex.CREDIT_RESTRICTION in sections.get("Report", ""):
+            meta["reason"] = codex.CREDIT_GUIDANCE
     return meta, sections
 
 
@@ -1181,7 +1197,9 @@ def replay_log(path: Path) -> "StreamState":
     return st
 
 
-NOT_DONE_RE = re.compile(r"(?:^|\n)\s*(?:\*\*)?\s*not done\b", re.I)
+# Only the opening status is a completion signal. Later sections can describe
+# checks deliberately excluded by the brief, including a "Not done" heading.
+NOT_DONE_RE = re.compile(r"\A\s*(?:#{1,6}\s+)?(?:\*\*)?\s*not done\b", re.I)
 
 
 class LineReader:
@@ -1700,7 +1718,8 @@ class Sidecar:
 
     def _reject(self, f: Path, why: str) -> None:
         text = f.read_text(encoding="utf-8", errors="replace")
-        report = f"---\nid: {f.stem}\nresult: rejected\ncost_usd: 0\n---\nBad job file: {why}\n\n## File\n\n{self.redact(text)}"
+        reason = _short(self.redact(why), 460)
+        report = f"---\nid: {f.stem}\nresult: rejected\nreason: Bad job file: {reason}\ncost_usd: 0\n---\n\n## File\n\n{self.redact(text)}"
         atomic_write(self.dirs["failed"] / f.name, self.redact(report))
         f.unlink()
         self.log(f"{f.stem}: rejected ({why})")
@@ -1977,14 +1996,14 @@ class Sidecar:
             cost_note = "Codex did not report usage. This turn may have incurred uncounted charges"
         not_done = ""
         if passed:
-            if NOT_DONE_RE.search(text or ""):
-                not_done = "its report says the job is not done"
-            elif run.live.refused_edits:
+            if run.live.refused_edits:
                 not_done = f"file changes were refused ({', '.join(sorted(set(run.live.refused_edits)))})"
             else:
                 unchanged = [p for p, m in run.outputs_mtime.items() if _mtime(run.cwd / p) == m]
                 if unchanged:
                     not_done = "these files it was to change are unchanged: " + ", ".join(unchanged)
+                elif NOT_DONE_RE.match(text):
+                    not_done = "the runner reported incomplete work"
         if auth:
             result = "auth_error"
         elif passed and not_done:
@@ -1999,7 +2018,9 @@ class Sidecar:
             result = run.outcome if run.outcome in ("timeout", "killed", "error") else "fail"
         subtype = str((data or {}).get("subtype") or "")
         reason = RESULT_WORDS.get(result, result)
-        if result == "fail" and subtype in SUBTYPE_WORDS:
+        if result == "fail" and job.provider == "codex" and codex.CREDIT_RESTRICTION in text:
+            reason = codex.CREDIT_GUIDANCE
+        elif result == "fail" and subtype in SUBTYPE_WORDS:
             reason += f": {SUBTYPE_WORDS[subtype]}"
         elif result == "timeout":
             reason += f" ({job.timeout_min:g} min)"

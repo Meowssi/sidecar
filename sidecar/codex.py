@@ -7,6 +7,11 @@ import os
 
 MODELS = ("gpt-5.4-mini", "gpt-5.3-codex")
 EFFORTS = ("low", "medium", "high", "xhigh")
+CREDIT_RESTRICTION = "codex_byok_restricted_by_api_credit_promo"
+CREDIT_GUIDANCE = (
+    "The OpenAI organization restricts Codex API usage. ChatGPT promotional API credits do not cover Codex. "
+    "Ask the organization owner to review paid Codex usage in API billing settings before retrying."
+)
 
 
 def command(executable: list[str], model: str, effort: str, resume: str) -> list[str]:
