@@ -2117,6 +2117,7 @@ class Sidecar:
             by_model[r.get("model") or "?"] = by_model.get(r.get("model") or "?", 0.0) + c
         per_job: dict[str, dict] = {}
         tokens = dict.fromkeys(TOKEN_KEYS, 0)
+        seconds, runs = 0.0, 0
         try:
             lines = self.usage_file.read_text(encoding="utf-8").splitlines() if self.usage_file.exists() else []
         except OSError:
@@ -2128,15 +2129,22 @@ class Sidecar:
                 continue
             if not isinstance(u, dict) or (since and str(u.get("time", "")) < since):
                 continue
-            j = per_job.setdefault(str(u.get("id")), {"id": u.get("id"), "title": u.get("title"), "model": u.get("model"), "cost": 0.0, "tokens": 0, "worst_case": False, "runs": 0})
-            j["cost"] += float(u.get("cost") or 0)
+            j = per_job.setdefault(str(u.get("id")), {"id": u.get("id"), "title": u.get("title"), "model": u.get("model"), "cost": 0.0, "tokens": 0, "in": 0, "out": 0, "seconds": 0.0, "worst_case": False, "runs": 0})
+            c = u.get("cost") or 0
+            j["cost"] += float(c) if _finite_number(c) else 0.0
             j["runs"] += 1
             j["worst_case"] = j["worst_case"] or u.get("priced") is False
+            d = u.get("duration_s") or 0
+            if _finite_number(d) and d > 0:
+                j["seconds"] += float(d)
+                seconds += float(d)
+            runs += 1
             for k in tokens:
                 v = (u.get("tokens") or {}).get(k, 0)
                 if _finite_number(v):
                     tokens[k] += int(v)
                     j["tokens"] += int(v)
+                    j["out" if k == "output" else "in"] += int(v)
         days = sorted(by_day.items())[-21:]
         return {
             "since": since,
@@ -2144,6 +2152,8 @@ class Sidecar:
             "by_day": [{"day": d, "cost": round(c, 4)} for d, c in days],
             "per_job": sorted(per_job.values(), key=lambda x: -x["cost"])[:40],
             "tokens": tokens,
+            "seconds": round(seconds, 1),
+            "runs": runs,
             "counted": round(sum(by_model.values()), 4),
             "ledger_all_time": ledger_total(self.ledger),
         }

@@ -458,3 +458,22 @@ def test_children_die_when_sidecar_process_dies():
         finally:
             k32.CloseHandle(ctypes.c_void_p(h))
     assert os.name == "nt"
+
+
+def test_usage_totals_time_and_tokens_in_and_out(tmp_path):
+    w = make(tmp_path)
+    recs = [
+        {"time": "2099-01-01T10:00:00", "id": "a", "title": "A", "model": "sonnet", "cost": 0.5, "priced": True, "duration_s": 30.0,
+         "tokens": {"input": 10, "output": 5, "cache_read": 100, "cache_write_5m": 1, "cache_write_1h": 2}},
+        {"time": "2099-01-01T10:05:00", "id": "a", "title": "A", "model": "sonnet", "cost": 0.25, "priced": True, "duration_s": 12.5,
+         "tokens": {"input": 4, "output": 6, "cache_read": 0, "cache_write_5m": 0, "cache_write_1h": 0}},
+        {"time": "2099-01-01T10:06:00", "id": "b", "title": "B", "model": "haiku", "cost": float("nan"), "priced": False, "duration_s": "x",
+         "tokens": {"input": 1, "output": 1}},
+    ]
+    w.usage_file.write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+    u = w.usage()
+    assert u["runs"] == 3 and u["seconds"] == 42.5
+    a = next(j for j in u["per_job"] if j["id"] == "a")
+    assert a["runs"] == 2 and a["seconds"] == 42.5 and a["in"] == 117 and a["out"] == 11 and a["cost"] == 0.75
+    b = next(j for j in u["per_job"] if j["id"] == "b")
+    assert b["cost"] == 0.0 and b["worst_case"] is True and b["seconds"] == 0.0

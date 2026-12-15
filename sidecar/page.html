@@ -1220,6 +1220,46 @@ dd {
   overflow-wrap: anywhere;
 }
 
+/* All jobs */
+
+.job.all { margin-bottom: var(--s2); }
+.job.all .status::before { display: none; }
+#aBody:empty { display: none; }
+
+.bars {
+  display: grid;
+  grid-template-columns: minmax(6rem, 16rem) minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: var(--s4);
+  row-gap: var(--s3);
+  font-size: var(--small);
+}
+
+.bars .label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.bars .track { display: block; height: 8px; min-width: 0; }
+
+.bars .fill {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  border-radius: 4px;
+  background: var(--meter);
+}
+
+.bars .val {
+  color: var(--secondary);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.bars .more { grid-column: 1 / -1; color: var(--secondary); }
+
 #btnStopJob {
   align-self: flex-start;
   margin-left: calc(-1 * var(--s3));
@@ -2250,6 +2290,17 @@ dialog .actions {
         <button id="btnStopJob" class="small-btn danger" hidden>Stop this job</button>
         <div id="dBody" class="panel"></div>
       </div>
+      <div id="all" class="panel" hidden>
+        <div>
+          <div class="heading">
+            <h3>All jobs</h3>
+            <span class="state" id="aState"></span>
+          </div>
+          <p class="path" id="aMeta"></p>
+        </div>
+        <dl id="aFacts"></dl>
+        <div id="aBody" class="panel"></div>
+      </div>
       <p class="message" id="message" role="status" aria-live="polite"></p>
     </section>
   </div>
@@ -2401,6 +2452,8 @@ dialog .actions {
 const TOKEN = "__SIDECAR_TOKEN__";
 const $ = (id) => document.getElementById(id);
 let S = null, selected = null;
+// The All jobs view: totals for every job counted since the spend count began.
+let allView = false, U = null, uKey = "";
 
 async function api(path, body) {
   const opt = { headers: { "X-Sidecar-Token": TOKEN } };
@@ -2689,6 +2742,28 @@ function render() {
     });
   }
 
+  if (rows.length) {
+    const t = allTotals();
+    const b = el("button", null, "job all");
+    b.id = "btnAll";
+    b.setAttribute("aria-pressed", String(allView));
+    b.appendChild(el("span", "All jobs", "name"));
+    b.appendChild(el("span", money(t.cost), "cost"));
+    b.appendChild(el("span", t.jobs + (t.jobs === 1 ? " job" : " jobs") + " \u00b7 " + shortNum(t.in + t.out) + " tokens", "status"));
+
+    b.addEventListener("click", () => {
+      allView = true;
+      selected = null;
+      render();
+    });
+
+    list.appendChild(b);
+  } else if (allView) {
+    allView = false;
+    $("all").hidden = true;
+    $("detailEmpty").hidden = false;
+  }
+
   for (const r of rows) {
     const b = el("button", null, "job");
     b.setAttribute("aria-pressed", String(r.id === selected));
@@ -2698,6 +2773,7 @@ function render() {
     b.appendChild(el("span", r.state, "status"));
 
     b.addEventListener("click", () => {
+      allView = false;
       selected = r.id;
       render();
       loadDetail();
@@ -2729,7 +2805,15 @@ function render() {
     ? new Date(acts[0].t * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
     : "";
 
-  if (selected) renderRunning();
+  // Finished jobs' totals come from the usage file: fetch it again only when a job finished or the count changed.
+  const key = (s.counts.done + s.counts.failed) + ":" + s.spent + ":" + s.count_since;
+  if (key !== uKey) {
+    uKey = key;
+    loadAll();
+  }
+
+  if (allView) renderAll();
+  else if (selected) renderRunning();
 }
 
 function actLine(a) {
@@ -2737,6 +2821,7 @@ function actLine(a) {
 }
 
 function showDetail(title, state, meta) {
+  $("all").hidden = true;
   $("detailEmpty").hidden = true;
   $("detail").hidden = false;
   $("dTitle").textContent = title;
@@ -2828,6 +2913,159 @@ async function loadDetail() {
     }
   } catch (e) {
     b.appendChild(el("p", e.message, "empty"));
+  }
+}
+
+/* All jobs */
+
+function shortNum(n) {
+  n = Number(n) || 0;
+  if (n >= 1e9) return (n / 1e9).toFixed(1) + "B";
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+  if (n >= 1e4) return Math.round(n / 1e3) + "k";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+  return String(Math.round(n));
+}
+
+function longTime(sec) {
+  sec = Math.max(0, Math.round(sec || 0));
+  const h = Math.floor(sec / 3600);
+  return h ? h + " h " + Math.floor((sec % 3600) / 60) + " min" : elapsed(sec);
+}
+
+// Finished jobs (the usage file, same window as the spend figure) plus running jobs (live).
+function allTotals() {
+  const t = {
+    cost: (S.spent || 0) + (S.live || 0),
+    in: 0, out: 0, seconds: 0, runs: 0, worst: false,
+    jobs: S.jobs.length + S.workers.length + S.queued.length,
+    parts: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+    byJob: [], byModel: {}
+  };
+
+  const add = (src) => {
+    src = src || {};
+    t.parts.input += Number(src.input || 0);
+    t.parts.output += Number(src.output || 0);
+    t.parts.cache_read += Number(src.cache_read || 0);
+    t.parts.cache_write += Number(src.cache_write_5m || 0) + Number(src.cache_write_1h || 0);
+  };
+
+  if (U) {
+    add(U.tokens);
+    t.seconds += Number(U.seconds || 0);
+    t.runs += Number(U.runs || 0);
+    for (const m of U.by_model) t.byModel[m.model] = (t.byModel[m.model] || 0) + Number(m.cost || 0);
+    for (const j of U.per_job) {
+      t.worst = t.worst || !!j.worst_case;
+      t.byJob.push({ title: j.title || j.id, cost: Number(j.cost || 0), note: j.runs > 1 ? j.runs + " runs" : "" });
+    }
+  }
+
+  for (const w of S.workers) {
+    add(w.tokens);
+    t.seconds += Number(w.seconds || 0);
+    t.runs += 1;
+    t.worst = t.worst || w.cost_source === "worst_case";
+    t.byModel[w.model] = (t.byModel[w.model] || 0) + Number(w.cost || 0);
+    t.byJob.push({ title: w.title, cost: Number(w.cost || 0), note: "running" });
+  }
+
+  t.out = t.parts.output;
+  t.in = t.parts.input + t.parts.cache_read + t.parts.cache_write;
+  return t;
+}
+
+// One-series horizontal bars: label, bar scaled to the largest value, value text.
+function bars(title, items, fmt, limit) {
+  const sec = el("div", null, "section");
+  sec.appendChild(el("h4", title));
+  const g = el("div", null, "bars");
+  const shown = items.slice(0, limit || items.length);
+  const max = Math.max(0, ...shown.map((x) => x.value));
+
+  for (const x of shown) {
+    const tip = x.label + ": " + fmt(x.value, true) + (x.note ? " (" + x.note + ")" : "");
+    const label = el("span", x.label + (x.note ? " \u00b7 " + x.note : ""), "label");
+    const track = el("span", null, "track");
+    const fill = el("span", null, "fill");
+    fill.style.width = (max > 0 ? Math.max(0, 100 * x.value / max) : 0) + "%";
+    if (x.value > 0) track.appendChild(fill);
+    const val = el("span", fmt(x.value, false), "val");
+    for (const e of [label, track, val]) e.title = tip;
+    g.appendChild(label);
+    g.appendChild(track);
+    g.appendChild(val);
+  }
+
+  if (items.length > shown.length) g.appendChild(el("span", "+ " + (items.length - shown.length) + " more", "more"));
+  sec.appendChild(g);
+  return sec;
+}
+
+function renderAll() {
+  $("detailEmpty").hidden = true;
+  $("detail").hidden = true;
+  $("all").hidden = false;
+
+  const t = allTotals();
+  const c = S.counts;
+  $("aState").textContent = c.running ? "Running" : "";
+  $("aState").dataset.state = c.running ? "Running" : "";
+  $("aMeta").textContent = S.count_since
+    ? "Counted since " + new Date(S.count_since).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })
+    : "Every job in this project";
+
+  const jobWords = [];
+  if (c.done) jobWords.push(c.done + " done");
+  if (c.failed) jobWords.push(c.failed + " failed");
+  if (c.running) jobWords.push(c.running + " running");
+  if (c.queued) jobWords.push(c.queued + " queued");
+
+  const wait = U ? null : "...";
+  facts("aFacts", [
+    ["Total cost", money(t.cost) + (t.worst ? " (worst case)" : "")],
+    ["Tokens", wait || shortNum(t.in) + " in \u00b7 " + shortNum(t.out) + " out"],
+    ["Jobs", jobWords.join(" \u00b7 ") || "0"],
+    ["Job time", wait || longTime(t.seconds)],
+    ["Average per run", wait || (t.runs ? money(t.cost / t.runs) : "-")],
+    ["Cache reads", wait || (t.in ? Math.round(100 * t.parts.cache_read / t.in) + "% of tokens in" : "-")]
+  ]);
+
+  const b = $("aBody");
+  b.textContent = "";
+  if (!U) return;
+
+  const usd = (v, full) => "$" + v.toFixed(full ? 4 : 2);
+  const tok = (v, full) => (full ? Number(v).toLocaleString() : shortNum(v));
+
+  const jobs = t.byJob.filter((x) => x.cost > 0).sort((a, z) => z.cost - a.cost)
+    .map((x) => ({ label: x.title, value: x.cost, note: x.note }));
+  if (jobs.length) b.appendChild(bars("Cost by job", jobs, usd, 10));
+
+  const models = Object.entries(t.byModel).filter(([, v]) => v > 0).sort((a, z) => z[1] - a[1])
+    .map(([k, v]) => ({ label: k, value: v }));
+  if (models.length) b.appendChild(bars("Cost by model", models, usd));
+
+  const parts = [
+    { label: "Input", value: t.parts.input },
+    { label: "Cache read", value: t.parts.cache_read },
+    { label: "Cache write", value: t.parts.cache_write },
+    { label: "Output", value: t.parts.output }
+  ];
+  if (t.in + t.out > 0) b.appendChild(bars("Tokens by type", parts, tok));
+}
+
+async function loadAll() {
+  const key = uKey;
+  try {
+    const u = await api("/api/usage");
+    if (key !== uKey) return;
+    U = u;
+    if (S) render();
+  } catch (e) {
+    if (key === uKey) uKey = "";  // try again on the next refresh
+    if (allView) say(e.message, true);
   }
 }
 
