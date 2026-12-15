@@ -53,8 +53,8 @@
   counter. Price Codex input, cached input and output separately. Codex reports
   usage at turn completion. The shared cap can overshoot by in-flight turns,
   and interrupted turns can lack usage. Show those limits to the operator.
-- Use Codex's local permissions and an isolated configuration. Keep Sidecar
-  state off limits to agent commands. Claude tool patterns and Codex sandbox
+- Use Codex's local permissions and an isolated configuration. Protect Sidecar
+  state against writes. Windows restricted tokens still permit reads. Claude tool patterns and Codex sandbox
   rules have different semantics. Document those differences.
 
 ## Verification

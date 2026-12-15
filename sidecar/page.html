@@ -1652,6 +1652,13 @@ main {
   font-weight: 650;
 }
 
+#keyProvider {
+  width: auto;
+  height: var(--s6);
+  padding: 0 var(--s2);
+  font-size: var(--small);
+}
+
 .hint {
   margin-left: auto;
   font-weight: 400;
@@ -4373,11 +4380,15 @@ dialog .actions {
 <main>
   <section class="card setup" id="setup" aria-label="First run" hidden>
     <form id="keyForm" autocomplete="off">
-      <label for="keyIn">
+      <div class="step-title">
         <span class="step">1</span>
-        API key
+        <label for="keyIn">API key</label>
+        <select id="keyProvider" aria-label="API key provider">
+          <option value="claude">Anthropic</option>
+          <option value="codex">OpenAI</option>
+        </select>
         <span class="hint" id="keyword"></span>
-      </label>
+      </div>
       <div class="pair">
         <input id="keyIn" type="password" autocomplete="off" placeholder="sk-ant-...">
         <button id="btnKey">Save</button>
@@ -4398,7 +4409,7 @@ dialog .actions {
     <div class="go">
       <div class="step-title">
         <span class="step">3</span>
-        Your Claude session
+        Your coding session
       </div>
       <button class="primary" id="btnSetup">
         <svg aria-hidden="true"><use href="#clipboard"/></svg>
@@ -4441,6 +4452,11 @@ dialog .actions {
         </div>
         <dl id="dFacts"></dl>
         <button id="btnStopJob" class="small-btn danger" hidden>Stop this job</button>
+        <form id="continueForm" class="pair" autocomplete="off" hidden>
+          <input id="followUp" aria-label="Follow-up message" placeholder="Send a follow-up in this session" maxlength="20000" required>
+          <button>Continue</button>
+        </form>
+        <button id="btnRetry" class="small-btn" hidden>Retry in a new session</button>
         <div id="dBody" class="panel"></div>
       </div>
       <div id="all" class="panel" hidden>
@@ -4559,14 +4575,39 @@ dialog .actions {
 
     <div class="set">
       <div class="heading">
-        <h4>API key</h4>
+        <h4><label for="defaultProvider">Default runner</label></h4>
+      </div>
+      <p class="message bad" id="settingsError" role="status" hidden></p>
+      <select id="defaultProvider">
+        <option value="claude">Claude Code</option>
+        <option value="codex">Codex</option>
+      </select>
+      <p class="muted">Applies to queued jobs without a provider or model. Set provider in each job to run both together.</p>
+    </div>
+
+    <div class="set">
+      <div class="heading">
+        <h4>Claude Code &middot; Anthropic key</h4>
         <button id="btnForget" class="small-btn danger">Forget key</button>
       </div>
       <form id="keyForm2" class="pair" autocomplete="off">
-        <input id="keyIn2" type="password" autocomplete="off" placeholder="New key" aria-label="New API key">
+        <input id="keyIn2" type="password" autocomplete="off" placeholder="New key" aria-label="Anthropic API key">
         <button id="btnKey2">Replace</button>
       </form>
       <p class="muted" id="keyState"></p>
+    </div>
+
+    <div class="set">
+      <div class="heading">
+        <h4>Codex &middot; OpenAI key</h4>
+        <button id="btnForgetCodex" class="small-btn danger">Forget key</button>
+      </div>
+      <form id="codexForm" class="pair" autocomplete="off">
+        <input id="codexIn" type="password" autocomplete="off" placeholder="sk-..." aria-label="OpenAI API key">
+        <button id="btnCodex">Save</button>
+      </form>
+      <p class="muted" id="codexState"></p>
+      <p class="muted">Codex reports cost after each turn. It can exceed the cap, and stopped turns may go uncounted.</p>
     </div>
 
     <div class="set">
@@ -4590,7 +4631,7 @@ dialog .actions {
     </div>
 
     <div class="set">
-      <h4>Your Claude session</h4>
+      <h4>Your coding session</h4>
       <div class="go">
         <button class="primary" id="btnSetup2">
           <svg aria-hidden="true"><use href="#clipboard"/></svg>
@@ -4639,7 +4680,7 @@ dialog .actions {
 "use strict";
 const TOKEN = "__SIDECAR_TOKEN__";
 const $ = (id) => document.getElementById(id);
-let S = null, selected = null;
+let S = null, selected = null, detailKey = "";
 // The All jobs view: totals for every job counted since the spend count began.
 let allView = false, U = null, uKey = "";
 
@@ -4682,11 +4723,16 @@ function say(text, bad) {
 async function act(name, body) {
   try {
     const r = await api("/api/" + name, body || {});
+    $("settingsError").hidden = true;
     say(r.message || "");
     await refresh();
     return r;
   } catch (e) {
-    say(e.message, true);
+    if ($("dlgSettings").open) {
+      $("settingsError").textContent = e.message;
+      $("settingsError").hidden = false;
+      $("settingsError").scrollIntoView({ block: "nearest" });
+    } else say(e.message, true);
   }
 }
 
@@ -4819,7 +4865,7 @@ async function copySetup(noteId) {
   } catch (e) { /* storage off */ }
 
   const n = $(noteId);
-  n.textContent = "Copied. Paste it into your Claude session.";
+  n.textContent = "Copied. Paste it into Claude Code or Codex.";
   clearTimeout(n._t);
   n._t = setTimeout(() => {
     n.textContent = "";
@@ -4836,6 +4882,33 @@ const STATE_WORD = {
 };
 
 let lastAlert = "";
+
+function runner(provider) {
+  return provider === "codex" ? "Codex" : "Claude Code";
+}
+
+const keyForms = [
+  ["claude", "keyForm2", "keyIn2", "btnKey2", "btnForget", "keyState"],
+  ["codex", "codexForm", "codexIn", "btnCodex", "btnForgetCodex", "codexState"]
+];
+
+function renderKeys(s) {
+  const select = $("keyProvider");
+  if (!select.dataset.chosen) select.value = s.default_provider;
+  const saved = s.providers[select.value].saved;
+  $("keyword").textContent = saved ? "Saved" : "";
+  $("keyIn").placeholder = saved ? KEY_DOTS : select.value === "codex" ? "sk-..." : "sk-ant-...";
+  $("btnKey").textContent = saved ? "Replace" : "Save";
+  if (document.activeElement !== $("defaultProvider")) $("defaultProvider").value = s.default_provider;
+  for (const [provider, , input, button, forget, state] of keyForms) {
+    const info = s.providers[provider];
+    $(input).placeholder = info.saved ? KEY_DOTS : "Paste a key";
+    $(button).textContent = info.saved ? "Replace" : "Save";
+    $(forget).hidden = !info.saved;
+    $(state).textContent = info.refused ? "Key refused. Replace to resume." :
+      info.saved ? "Saved in your system keyring" : "No key saved";
+  }
+}
 
 const KEY_DOTS = "\u2022".repeat(12);
 
@@ -4874,25 +4947,17 @@ function render() {
 
   // First run stays until the key and cap are set and the setup message was copied once.
   $("setup").hidden = s.key_saved && s.cap != null && wasCopied() && !$("setupNote").textContent;
-  $("keyword").textContent = s.key_saved ? "Saved" : "";
-  // A saved key shows as dots (placeholder only, never the key); typing one in replaces it.
-  const dots = s.key_saved ? KEY_DOTS : "";
-  $("keyIn").placeholder = dots || "sk-ant-...";
-  $("keyIn2").placeholder = dots || "Paste a key";
-  $("btnKey").textContent = s.key_saved ? "Replace" : "Save";
-  $("btnKey2").textContent = s.key_saved ? "Replace" : "Save";
-  $("btnForget").hidden = !s.key_saved;
+  renderKeys(s);
   fillCap("capIn", s.cap);
   fillCap("capIn2", s.cap);
 
   // Paused: running jobs finish, no new ones start. The button flips to Resume (the start action).
   const paused = !!(s.started && s.paused);
-  $("btnStart").disabled = s.cap == null || !s.key_saved || (s.started && !s.alert);
+  $("btnStart").disabled = s.cap == null || !s.key_saved || s.started;
   $("btnPause").disabled = !s.started;
   $("btnPause").dataset.mode = paused ? "resume" : "pause";
   $("pauseWord").textContent = paused ? "Resume" : "Pause";
   $("btnPause").classList.toggle("primary", paused);
-  $("keyState").textContent = s.key_saved ? "Saved in your system keyring" : "No key saved";
   $("projword").textContent = s.project || "";
 
   if (document.activeElement !== $("parIn") && s.parallel != null) {
@@ -4907,6 +4972,7 @@ function render() {
     rows.push({
       id: w.id,
       title: w.title,
+      provider: w.provider,
       state: "Running",
       cost: money(w.cost) + (w.cost_source === "worst_case" ? " (worst case)" : "")
     });
@@ -4916,15 +4982,19 @@ function render() {
     rows.push({
       id: q.id,
       title: q.title,
-      state: "Queued",
+      provider: q.provider,
+      state: q.blocked ? "Needs key" : "Queued",
       cost: ""
     });
   }
 
+  const pending = new Set(rows.map((row) => row.id));
   for (const j of s.jobs) {
+    if (pending.has(j.id)) continue;
     rows.push({
       id: j.id,
       title: j.title,
+      provider: j.result === "rejected" ? "" : j.provider,
       state: j.ok ? "Done" : "Failed",
       cost: money(j.cost)
     });
@@ -4958,13 +5028,13 @@ function render() {
     b.dataset.state = r.state;
     b.appendChild(el("span", r.title, "name"));
     b.appendChild(el("span", r.cost, "cost"));
-    b.appendChild(el("span", r.state, "status"));
+    b.appendChild(el("span", r.provider ? runner(r.provider) + " \u00b7 " + r.state : r.state, "status"));
 
     b.addEventListener("click", () => {
       allView = false;
+      if (selected !== r.id) $("followUp").value = "";
       selected = r.id;
       render();
-      loadDetail();
     });
 
     list.appendChild(b);
@@ -5001,7 +5071,16 @@ function render() {
   }
 
   if (allView) renderAll();
-  else if (selected) renderRunning();
+  else if (selected) {
+    const row = rows.find((r) => r.id === selected);
+    const key = JSON.stringify(row);
+    if (key !== detailKey || (row && (row.state === "Running" || !row.cost))) {
+      detailKey = key;
+      loadDetail();
+    }
+  } else {
+    detailKey = "";
+  }
 }
 
 function actLine(a) {
@@ -5036,13 +5115,14 @@ function renderRunning() {
 
   if (!w) return;
 
-  showDetail(w.title, "Running", w.id);
+  showDetail(w.title, "Running", w.id + (w.session_id ? " \u00b7 Session " + w.session_id : ""));
 
   facts("dFacts", [
+    ["Runner", runner(w.provider)],
     ["Model", w.model + " \u00b7 " + w.effort],
     ["Elapsed", elapsed(w.seconds)],
     ["Tokens", tokenWord(w.tokens)],
-    ["Cost so far", money(w.cost) + (w.cost_source === "worst_case" ? " (worst case)" : "")]
+    ["Cost so far", w.provider === "codex" && !w.tokens.in ? "Pending turn completion" : money(w.cost) + (w.cost_source === "worst_case" ? " (worst case)" : "")]
   ]);
 
   const b = $("dBody");
@@ -5059,6 +5139,9 @@ function renderRunning() {
 
 async function loadDetail() {
   if (!selected) return;
+  const key = detailKey;
+  $("continueForm").hidden = true;
+  $("btnRetry").hidden = true;
 
   if (S.workers.find((x) => x.id === selected)) {
     renderRunning();
@@ -5074,25 +5157,34 @@ async function loadDetail() {
   if (q) {
     showDetail(q.title, "Queued", q.id);
     facts("dFacts", [
+      ["Runner", q.provider ? runner(q.provider) : "-"],
       ["Model", q.model],
       ["Lane", q.lane]
     ]);
+    if (q.blocked) b.appendChild(el("p", q.blocked, "muted"));
     return;
   }
 
   try {
     const r = await api("/api/report?id=" + encodeURIComponent(id));
-    if (selected !== id) return;
+    if (selected !== id || detailKey !== key) return;
 
+    $("continueForm").hidden = !r.meta.session_id || !r.meta.model;
+    $("btnRetry").hidden = !r.meta.model;
     const j = S.jobs.find((x) => x.id === id);
-    showDetail(r.meta.title || id, j && j.ok ? "Done" : "Failed", id);
+    showDetail(r.meta.title || id, j && j.ok ? "Done" : "Failed",
+      id + (r.meta.session_id ? " \u00b7 Session " + r.meta.session_id : ""));
 
     facts("dFacts", [
+      ["Runner", r.meta.result === "rejected" ? "-" : runner(r.meta.provider)],
       ["Result", r.meta.result || "-"],
       ["Model", r.meta.model || "-"],
       ["Cost", money(r.meta.cost_usd)]
     ]);
 
+    if (r.meta.provider === "codex" && (r.meta.cost_usd || "").includes("usage")) {
+      b.appendChild(el("p", r.meta.cost_usd, "muted"));
+    }
     for (const [k, v] of Object.entries(r.sections || {})) {
       const sec = el("div", null, "section");
       sec.appendChild(el("h4", k));
@@ -5100,7 +5192,7 @@ async function loadDetail() {
       b.appendChild(sec);
     }
   } catch (e) {
-    b.appendChild(el("p", e.message, "empty"));
+    if (selected === id && detailKey === key) b.appendChild(el("p", e.message, "empty"));
   }
 }
 
@@ -5345,6 +5437,18 @@ $("btnQuit").addEventListener("click", async () => {
   }
 });
 
+onSubmit("continueForm", async () => {
+  const id = selected;
+  if (await act("continue", { id, message: $("followUp").value }) && selected === id) $("followUp").value = "";
+});
+
+$("btnRetry").addEventListener("click", async () => {
+  const id = selected;
+  if (await confirmBox("Retry this job?", "Queue the original brief in a fresh session on the same runner.", "Retry")) {
+    act("retry", { id });
+  }
+});
+
 $("btnStopJob").addEventListener("click", async () => {
   const id = selected;
   if (id && await confirmBox("Stop this job?", "What it spent so far is still counted.", "Stop job")) {
@@ -5352,23 +5456,33 @@ $("btnStopJob").addEventListener("click", async () => {
   }
 });
 
-onSubmit("keyForm", async () => {
-  const k = $("keyIn").value;
+$("keyProvider").addEventListener("change", () => {
+  $("keyProvider").dataset.chosen = "1";
   $("keyIn").value = "";
-  await act("setup/key", { key: k });
+  if (S) renderKeys(S);
 });
 
-onSubmit("keyForm2", async () => {
-  const k = $("keyIn2").value;
-  $("keyIn2").value = "";
-  await act("setup/key", { key: k });
+$("defaultProvider").addEventListener("change", async () => {
+  const select = $("defaultProvider");
+  if (!await act("provider", { provider: select.value })) select.value = S.default_provider;
 });
 
-$("btnForget").addEventListener("click", async () => {
-  if (await confirmBox("Forget the saved key?", "Nothing runs until you save a new one.", "Forget key")) {
-    act("forget");
-  }
-});
+async function saveKey(provider, input) {
+  const key = $(input).value;
+  $(input).value = "";
+  await act("setup/key", { provider, key });
+}
+
+onSubmit("keyForm", () => saveKey($("keyProvider").value, "keyIn"));
+
+for (const [provider, form, input, , forget] of keyForms) {
+  onSubmit(form, () => saveKey(provider, input));
+  $(forget).addEventListener("click", async () => {
+    if (await confirmBox("Forget the " + runner(provider) + " key?", "Jobs for this runner will wait for a new key.", "Forget key")) {
+      act("forget", { provider });
+    }
+  });
+}
 
 onSubmit("capForm", async () => {
   await act("cap", { cap: $("capIn").value });

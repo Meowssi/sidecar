@@ -1,6 +1,6 @@
 """Sidecar: spend your own API key on queued headless jobs in one project folder.
 
-Sidecar runs the Claude Code program (`claude -p --output-format stream-json --verbose ...`)
+Sidecar runs Claude Code or Codex
 once per job file in <project>/.sidecar/queue/<id>.md (format: job_template.md), with the
 key only in that child's environment. It reads the events live into a step list and a
 redacted per-job log (.sidecar/logs/<id>.jsonl), writes the report to .sidecar/done/ or
@@ -35,6 +35,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from . import codex
+
 HERE = Path(__file__).resolve().parent
 # Product name in one place, so a rename touches only these lines (the page shows APP_NAME too).
 APP_NAME = "Sidecar"
@@ -45,6 +47,9 @@ DEFAULT_PORT = 7840
 
 MODELS = ("opus", "sonnet", "haiku", "fable")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+PROVIDERS = ("claude", "codex")
+PROVIDER_MODELS = {"claude": MODELS, "codex": codex.MODELS}
+PROVIDER_EFFORTS = {"claude": EFFORTS, "codex": codex.EFFORTS}
 DEFAULT_LANES = {"main": 2}  # sidecar.toml [lanes] replaces this
 DEFAULT_PARALLEL = 3  # "jobs at once": total running jobs across all lanes (saved in state.json)
 MAX_PARALLEL = 10
@@ -65,7 +70,6 @@ REDACTED = "[REDACTED]"
 DEFAULT_PERMISSION_MODE = "dontAsk"
 KEYRING_SERVICE = "sidecar"  # tests use their own service name and an in-memory keyring
 KEYRING_USER = "anthropic_api_key"
-FORGET_KEY_CMD = "sidecar --forget-key"
 
 # Credentials that outrank ANTHROPIC_API_KEY in Claude Code's auth order; dropped
 # from the child so the job is billed to the key and nothing else.
@@ -88,6 +92,7 @@ _SHELL_DENIED = ("git commit *", "git push *")
 _EDIT_DENIED = (
     ".git/**",
     ".claude/**",
+    ".codex/**",
     "CLAUDE.md",
     "CLAUDE.local.md",
     "AGENTS.md",
@@ -124,16 +129,15 @@ BASE_ALLOWED_TOOLS = ("Edit(./**)", "TodoWrite")
 JOB_SETTINGS = {"disableAllHooks": True}
 
 # How a refused key shows up (stderr / result text of `claude -p`). Unproven against a real 401.
-AUTH_ERROR_RE = re.compile(r"authentication_error|invalid x-api-key|invalid api key|failed to authenticate", re.I)
+AUTH_ERROR_RE = re.compile(r"authentication_error|invalid x-api-key|invalid api key|incorrect api key|invalid_api_key|failed to authenticate", re.I)
 
 JOB_RULES = """
 
 ---
 Sidecar job rules (added by Sidecar; they win over anything above):
 - Do not commit or push: no git commit, no git push. Leave changed files in the working tree; whoever reads your report commits them.
-- Do not edit any CLAUDE.md, anything under .claude/, .git/, .mcp.json, sidecar.toml or the .sidecar/ folder.
-- Never read, print or write the ANTHROPIC_API_KEY environment variable, and never print the whole environment.
-- Change files only with the Edit and Write tools (Read a file before you change it). Shell commands that write files (heredocs, sed -i, > or >> redirects, Set-Content) are refused.
+- Never access .sidecar/. Do not edit any AGENTS.md or CLAUDE.md, anything under .codex/, .claude/, .git/, .mcp.json, sidecar.toml or the .sidecar/ folder.
+- Never read, print or write any API key, and never print the whole environment.
 - Nobody can answer questions or permission prompts. If you are blocked, stop and say why.
 - If any part of the job is not done, start your final message with "Not done:" and say what is missing.
 - Your final message is your report: what you did, files changed, checks run with their result, what is not done.
@@ -157,6 +161,9 @@ class Config:
     rules: str = ""  # extra text added to every job's brief
     default_model: str = "sonnet"
     default_effort: str = "medium"
+    default_provider: str = "claude"
+    codex_model: str = codex.MODELS[0]
+    codex_effort: str = "medium"
 
 
 def _rule_text(v, name: str) -> str:
@@ -176,7 +183,7 @@ def load_config(project: Path) -> Config:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
         raise ConfigError(f"{CONFIG_NAME} could not be read: {e}") from e
-    known = {"allowed_commands", "locked_paths", "lanes", "rules", "default_model", "default_effort"}
+    known = {"allowed_commands", "locked_paths", "lanes", "rules", "default_model", "default_effort", "default_provider", "codex_model", "codex_effort"}
     extra = set(data) - known
     if extra:
         raise ConfigError(f"{CONFIG_NAME} has unknown settings: {', '.join(sorted(extra))}")
@@ -212,6 +219,11 @@ def load_config(project: Path) -> Config:
     if effort not in EFFORTS:
         raise ConfigError(f"default_effort must be one of {', '.join(EFFORTS)}")
     cfg.default_effort = effort
+    for name, choices in (("default_provider", PROVIDERS), ("codex_model", codex.MODELS), ("codex_effort", codex.EFFORTS)):
+        value = str(data.get(name, getattr(cfg, name))).lower()
+        if value not in choices:
+            raise ConfigError(f"{name} must be one of {', '.join(choices)}")
+        setattr(cfg, name, value)
     return cfg
 
 
@@ -225,12 +237,13 @@ def disallowed_tools(cfg: Config | None = None) -> tuple:
     return (*_SHELL_DENY_RULES, *_edit_rules(_EDIT_DENIED), *_edit_rules(cfg.locked_paths), *_edit_rules(_OWN_DENIED))
 
 
-def job_rules(cfg: Config | None = None) -> str:
+def job_rules(cfg: Config | None = None, provider: str = "claude") -> str:
     """JOB_RULES plus the commands this project allows and its own rules text."""
     cfg = cfg or Config()
-    lines = []
+    editor = "apply_patch" if provider == "codex" else "the Edit and Write tools"
+    lines = [f"- Read files before editing. Change files only with {editor}. Never use shell commands to write files."]
     if cfg.allowed_commands:
-        lines.append("- Shell commands you may run (exactly as written; anything else is refused): " + "; ".join(f"`{c}`" for c in cfg.allowed_commands) + ".")
+        lines.append("- Shell commands you may run (use only these commands): " + "; ".join(f"`{c}`" for c in cfg.allowed_commands) + ".")
     else:
         lines.append("- No shell commands that change anything are allowed in this project; read and edit files only.")
     if cfg.locked_paths:
@@ -242,18 +255,18 @@ def job_rules(cfg: Config | None = None) -> str:
 
 
 def readme_for_claude(cfg: Config | None = None) -> str:
-    """What a Claude session working in this project needs to queue Sidecar jobs itself."""
+    """What a coding session working in this project needs to queue Sidecar jobs itself."""
     cfg = cfg or Config()
     lanes = ", ".join(f"`{name}` (up to {n} at once)" for name, n in cfg.lanes.items())
     template = (HERE / "job_template.md").read_text(encoding="utf-8")
     return (
-        "# Sidecar job queue (for Claude)\n\n"
-        "Sidecar runs the Claude Code program on the owner's API key, once for each job file in `.sidecar/queue/`.\n"
+        "# Sidecar job queue (Claude Code and Codex)\n\n"
+        "Sidecar runs Claude Code or Codex on the owner's API key, once for each job file in `.sidecar/queue/`.\n"
         "Written by Sidecar each time it starts; edits here are overwritten.\n\n"
         "## How to hand over work\n\n"
         "- Write one job file per job into `.sidecar/queue/<id>.md` (id: lowercase words and dashes), whole, in one step.\n"
         "- Jobs run only after the owner clicks Start on Sidecar's page; until then they wait in the queue.\n"
-        "- One spend cap, set on the page, covers every job. When it is reached, running jobs stop and nothing new starts.\n"
+        "- One spend cap, set on the page, covers every job. Codex usage arrives at turn end and may exceed the cap.\n"
         "- Each job starts fresh: put everything it needs in the brief (task, files, the one check that proves it).\n"
         "- Jobs never commit or push; changed files stay in the working tree for you or the owner to review.\n"
         "- Do not edit anything else in `.sidecar/`.\n\n"
@@ -264,8 +277,10 @@ def readme_for_claude(cfg: Config | None = None) -> str:
         "- `.sidecar/failed/<id>.md`: report of a job that stopped, was not done, or had a bad job file (the reason is at the top).\n\n"
         "## Job file format\n\n"
         "Front matter between `---` lines, then the brief. `title` is required. "
-        f"`model` ({', '.join(MODELS)}; default `{cfg.default_model}`), "
-        f"`effort` ({', '.join(EFFORTS)}; default `{cfg.default_effort}`), "
+        "Set `provider: claude` or `provider: codex` per job. Use distinct files for concurrent jobs. "
+        "A model implies its provider. Omit both to follow the runner selected in Settings. "
+        f"Claude models: {', '.join(MODELS)} (default {cfg.default_model}, effort {cfg.default_effort}). "
+        f"Codex models: {', '.join(codex.MODELS)} (default {cfg.codex_model}, effort {cfg.codex_effort}). "
         f"`lane` ({lanes}; default `{next(iter(cfg.lanes))}`), "
         f"`timeout_min` (default {DEFAULT_TIMEOUT_MIN:g}, at most {MAX_TIMEOUT_MIN:g}) and "
         "`outputs` (comma-separated project paths the job must change) are optional.\n\n"
@@ -274,13 +289,14 @@ def readme_for_claude(cfg: Config | None = None) -> str:
 
 
 def setup_prompt(repo: Path, root: Path, url: str) -> str:
-    """The text the page's "Get set up" button copies, for the owner to paste into a running Claude
+    """The text the page's "Get set up" button copies, for the owner to paste into a running coding
     session. Absolute paths, so it works whatever folder that session started in."""
     root = Path(root)
     return (
         f"Sidecar is running for this project ({Path(repo)}) at {url}. "
         f"To delegate, write one job file per job into {root / 'queue'}, following {root / 'README-for-claude.md'}. "
-        "Jobs run only after I click Start and stop at my spend cap. "
+        "Use provider: claude or provider: codex for explicit routing. Give parallel jobs different files. "
+        "Jobs run only after I click Start and share my spend cap. "
         f"Check {root / 'done'} and {root / 'failed'} for results. "
         "Don't touch anything else in .sidecar. "
         "From now on, delegate suitable work there when I ask or when it fits."
@@ -318,11 +334,12 @@ class Job:
     title: str
     body: str
     timeout_min: float = DEFAULT_TIMEOUT_MIN
-    resume: str = ""  # Claude session id this job continues (claude --resume)
+    resume: str = ""  # session id within this provider
     outputs: tuple = ()  # project-relative files the job promises to change (checked at the end)
+    provider: str = "claude"
 
 
-FRONT_KEYS = ("model", "effort", "lane", "title", "timeout_min", "resume", "outputs")
+FRONT_KEYS = ("provider", "model", "effort", "lane", "title", "timeout_min", "resume", "outputs")
 
 
 def _meta_number(meta: dict, name: str, default):
@@ -338,11 +355,11 @@ def _meta_number(meta: dict, name: str, default):
     return v
 
 
-def parse_job(text: str, job_id: str = "", cfg: Config | None = None) -> Job:
+def parse_job(text: str, job_id: str = "", cfg: Config | None = None, default_provider: str | None = None) -> Job:
     """Read a job file. Model, effort and lane may be left out: sidecar.toml's defaults (or the
     first lane) fill them. Unknown front matter keys (an old per-job budget line too) are ignored."""
     cfg = cfg or Config(lanes=dict(LANE_LIMITS))
-    text = text.replace("\r\n", "\n").lstrip("﻿")
+    text = text.replace("\r\n", "\n").lstrip("\ufeff")
     if not text.startswith("---\n"):
         # A writer sometimes drops the opening ---: accept a file whose first line is a known
         # front matter key, as long as a closing --- follows.
@@ -363,14 +380,21 @@ def parse_job(text: str, job_id: str = "", cfg: Config | None = None) -> Job:
             raise JobError(f"bad front matter line: {line!r}")
         meta[k.strip().lower()] = v.strip().strip("'\"")
     body = text[end + 4 :].lstrip("-").lstrip("\n")
-    model = (meta.get("model") or cfg.default_model).lower()
-    effort = (meta.get("effort") or cfg.default_effort).lower()
+    model = meta.get("model", "").lower()
+    provider = meta.get("provider", "").lower()
+    if not provider and model:
+        provider = next((p for p in PROVIDERS if model in PROVIDER_MODELS[p]), "")
+    provider = provider or default_provider or cfg.default_provider
+    if provider not in PROVIDERS:
+        raise JobError("provider must be claude or codex")
+    model = model or (cfg.codex_model if provider == "codex" else cfg.default_model)
+    effort = meta.get("effort", "").lower() or (cfg.codex_effort if provider == "codex" else cfg.default_effort)
     lane = (meta.get("lane") or next(iter(cfg.lanes))).lower()
     title = meta.get("title", "")
-    if model not in MODELS:
-        raise JobError(f"model must be one of {', '.join(MODELS)}")
-    if effort not in EFFORTS:
-        raise JobError(f"effort must be one of {', '.join(EFFORTS)}")
+    if model not in PROVIDER_MODELS[provider]:
+        raise JobError(f"model must be one of {', '.join(PROVIDER_MODELS[provider])} for {provider}")
+    if effort not in PROVIDER_EFFORTS[provider]:
+        raise JobError(f"effort must be one of {', '.join(PROVIDER_EFFORTS[provider])} for {provider}")
     if lane not in cfg.lanes:
         raise JobError(f"lane must be one of {', '.join(cfg.lanes)}")
     if not title:
@@ -388,10 +412,11 @@ def parse_job(text: str, job_id: str = "", cfg: Config | None = None) -> Job:
             raise JobError(f"outputs must be paths inside the project folder: {p!r}")
         outputs.append(p)
     resume = meta.get("resume", "")
-    if resume and not SESSION_RE.match(resume):
-        raise JobError("resume must be a Claude session id (letters, digits, - and _)")
+    if resume and (not SESSION_RE.fullmatch(resume) or resume.startswith("-")):
+        raise JobError("resume must be a session id (letters, digits, - and _)")
     return Job(
         resume=resume,
+        provider=provider,
         id=job_id,
         model=model,
         effort=effort,
@@ -491,10 +516,20 @@ def redact(text: str, key: str | None) -> str:
     return text
 
 
-def child_env(key: str) -> dict:
-    env = {k: v for k, v in os.environ.items() if k not in COMPETING_ENV}
-    env["ANTHROPIC_API_KEY"] = key
+def child_env(key: str, provider: str = "claude", codex_home: Path | None = None) -> dict:
+    drop = {*COMPETING_ENV, "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+            "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_HOME", "CODEX_THREAD_ID"}
+    env = {k: v for k, v in os.environ.items() if k.upper() not in drop}
     env["SIDECAR_JOB"] = "1"
+    if provider == "codex":
+        if not codex_home:
+            raise ValueError("Codex needs an isolated home")
+        env["CODEX_HOME"] = str(codex_home)
+        env["CODEX_API_KEY"] = key
+        return env
+    if provider != "claude":
+        raise ValueError("unknown provider")
+    env["ANTHROPIC_API_KEY"] = key
     # Claude Code strips credentials (ANTHROPIC_API_KEY included) from the Bash commands,
     # hooks and MCP servers it starts; it keeps them for its own API calls.
     # code.claude.com/docs/en/env-vars, "What the subprocess environment scrub removes".
@@ -704,7 +739,7 @@ def split_report(text: str) -> tuple[dict, dict]:
 
 def _short(text, n: int = 160) -> str:
     text = " ".join(str(text or "").split())
-    return text if len(text) <= n else text[: n - 1] + "…"
+    return text if len(text) <= n else text[: n - 1] + "\u2026"
 
 
 def describe_tool(name: str, inp) -> str:
@@ -719,7 +754,7 @@ def describe_tool(name: str, inp) -> str:
         return f"Writing {_short(path, 120)}"
     if name == "NotebookEdit":
         return f"Editing notebook {_short(path, 120)}"
-    if name in ("Bash", "PowerShell"):
+    if name in ("Bash", "PowerShell", "Shell"):
         return f"Running a command: {_short(inp.get('command'), 140)}"
     if name == "Grep":
         return f"Searching the code for {_short(inp.get('pattern'), 100)}"
@@ -1075,6 +1110,8 @@ def replay_log(path: Path) -> "StreamState":
             continue
         ev = rec.get("e") if isinstance(rec, dict) and isinstance(rec.get("e"), dict) else rec
         if isinstance(ev, dict):
+            if ev.get("type") == "sidecar" and ev.get("run_start"):
+                st = StreamState()  # a retry or continuation has its own usage
             st.feed(ev, float(rec.get("t") or 0) if isinstance(rec, dict) and _finite_number(rec.get("t")) else 0.0)
     return st
 
@@ -1133,7 +1170,9 @@ class Run:
     charged: bool = False  # its cost is in the ledger
     stopped_by_user: bool = False
     stopped_for_cap: bool = False  # the cap was lowered below what the running jobs hold
-    key: str = ""  # the key this job was started with (redacted even after a key change)
+    codex_message: str = ""
+    previous_usage: dict = field(default_factory=dict)
+    key: str = field(default="", repr=False)  # the key this job was started with (redacted even after a key change)
     live: StreamState = field(default_factory=StreamState)
     brief: str = ""  # the original brief (a continuation's body is only the new message)
     history: str = ""  # path of the earlier report a continuation or retry replaced
@@ -1160,7 +1199,7 @@ class Finished:
 RESULT_WORDS = {
     "pass": "Finished",
     "not_done": "Not done",
-    "fail":"Finished, but Claude said the job did not succeed",
+    "fail": "The job did not succeed",
     "timeout": "Ran past its time limit and was stopped",
     "killed": "Stopped because Sidecar was quit",
     "stopped": "Stopped by you",
@@ -1191,7 +1230,7 @@ class Sidecar:
     root: Path  # <project>/.sidecar
     repo: Path  # the project folder jobs run in
     claude_cmd: list[str]
-    api_key: str
+    api_key: str = field(repr=False)
     clock: object = time.time
     cap: float | None = None  # sets the cap; None keeps the saved one (no default: the user types it)
     cfg: Config | None = None  # sidecar.toml; None reads it from the project folder
@@ -1204,7 +1243,9 @@ class Sidecar:
     cap_reached: bool = False
     waiting_room: bool = False  # under the cap, but running jobs hold the rest of it; clears each tick
     message: str = ""
-    alert: str = ""  # stays on screen until Sidecar restarts (refused key)
+    codex_cmd: list[str] = field(default_factory=lambda: [shutil.which("codex") or "codex"])
+    openai_key: str = field(default="", repr=False)
+    refused: set[str] = field(default_factory=set)
 
     def __post_init__(self):
         self.root = Path(self.root)
@@ -1217,7 +1258,7 @@ class Sidecar:
             self.dirs[name].mkdir(parents=True, exist_ok=True)
         self.ledger = self.root / "ledger.csv"
         self.usage_file = self.root / "usage.jsonl"
-        self._keys: list[str] = [self.api_key] if self.api_key else []
+        self._keys = [key for key in (self.api_key, self.openai_key) if key]
         self.activity: list[dict] = []  # newest last
         self._lock = threading.RLock()
         self.state = self._load_state()
@@ -1264,13 +1305,14 @@ class Sidecar:
             par = DEFAULT_PARALLEL
         return {
             "parallel": par,
+            "provider": raw.get("provider") if raw.get("provider") in PROVIDERS else None,
             "cap": cap,
             "count_since": since if isinstance(since, str) and cap is not None else None,
             "spent": _state_number(raw.get("spent"), 0.0) if cap is not None else 0.0,
         }
 
     def save_state(self) -> None:
-        keys = ("cap", "count_since", "spent", "parallel")
+        keys = ("cap", "count_since", "spent", "parallel", "provider")
         keep = {k: self.state.get(k) for k in keys}
         atomic_write(self.root / "state.json", json.dumps(keep, indent=2) + "\n")
 
@@ -1279,9 +1321,39 @@ class Sidecar:
             text = redact(text, k)
         return text or ""
 
-    def set_key(self, key: str | None) -> None:
-        """New key for jobs started from now on. Old keys stay redacted."""
-        self.api_key = key or ""
+    @property
+    def default_provider(self) -> str:
+        return self.state["provider"] or self.cfg.default_provider
+
+    def set_provider(self, provider: str) -> None:
+        if provider not in PROVIDERS:
+            raise ValueError("provider must be claude or codex")
+        self.state["provider"] = provider
+        self.save_state()
+
+    def key_for(self, provider: str) -> str:
+        if provider not in PROVIDERS:
+            raise ValueError("provider must be claude or codex")
+        return self.openai_key if provider == "codex" else self.api_key
+
+    def provider_block(self, provider: str) -> str:
+        if not self.key_for(provider):
+            return f"Save a key for {provider} in Settings."
+        if provider in self.refused:
+            return f"The {provider} key was refused. Replace it in Settings."
+        return ""
+
+    def has_key(self) -> bool:
+        return any(self.key_for(p) for p in PROVIDERS)
+
+    def set_key(self, key: str | None, provider: str = "claude") -> None:
+        """New key for future jobs. Running jobs retain their original key."""
+        self.key_for(provider)  # validate
+        if provider == "codex":
+            self.openai_key = key or ""
+        else:
+            self.api_key = key or ""
+        self.refused.discard(provider)
         if key and key not in self._keys:
             self._keys.append(key)
 
@@ -1318,7 +1390,7 @@ class Sidecar:
             del self.activity[:100]
 
     def log(self, msg: str) -> None:
-        msg = self.redact(redact(msg, self.api_key))
+        msg = self.redact(msg)
         self.message = msg
         self.note("", APP_NAME, msg)
         try:
@@ -1335,6 +1407,8 @@ class Sidecar:
         line = json.dumps({"t": round(time.time(), 3), "e": event}, ensure_ascii=False)
         if len(line) > MAX_LOG_LINE:
             cut = {"type": event.get("type", "raw"), "subtype": event.get("subtype"), "text": f"[event cut: {len(line)} characters]", "head": line[: MAX_LOG_LINE // 2]}
+            if event.get("type") == "result" and event.get("modelUsage"):
+                cut["modelUsage"] = event["modelUsage"]
             line = json.dumps({"t": round(time.time(), 3), "e": cut}, ensure_ascii=False)
         with self.log_path(job_id).open("a", encoding="utf-8", newline="\n") as f:
             f.write(line + "\n")
@@ -1363,23 +1437,27 @@ class Sidecar:
             how = "counted from tokens; the log may be incomplete" + ("" if priced else "; a model had no listed price, so the worst-case price was used")
             body = f.read_text(encoding="utf-8", errors="replace")
             try:
-                job = parse_job(body, f.stem, self.cfg)
+                job = parse_job(body, f.stem, self.cfg, info.get("provider", "claude"))
                 title, model, effort, lane, brief = job.title, job.model, job.effort, job.lane, (info.get("brief") or job.body)
             except JobError:
                 title, model, effort, lane, brief = f.stem, "?", "", "", body
-            out_tail = self.redact(redact(read_tail(self.dirs["tmp"] / f"{f.stem}.out"), self.api_key))[-4000:]
+            provider = info.get("provider", "claude")
+            model, effort = info.get("model", model), info.get("effort", effort)
+            if provider == "codex" and not (st.result or {}).get("modelUsage"):
+                how = "Codex usage was unavailable. Charges may be missing"
+            out_tail = self.redact(read_tail(self.dirs["tmp"] / f"{f.stem}.out"))[-4000:]
             report = (
-                f"---\nid: {f.stem}\ntitle: {title}\nmodel: {model}\neffort: {effort}\nlane: {lane}\nresult: interrupted\n"
+                f"---\nid: {f.stem}\ntitle: {title}\nprovider: {provider}\nmodel: {model}\neffort: {effort}\nlane: {lane}\nresult: interrupted\n"
                 f"cost_usd: {cost:.4f} ({how}, Sidecar stopped mid-run)\nsession_id: {sid}\n"
                 f"finished: {datetime.now().isoformat(timespec='seconds')}\n---\n\n## Report\n\n"
                 f"Sidecar stopped while this job ran (crash or window closed). Charged ${cost:.4f} ({how}).\n"
                 "Check the working tree for half-done changes. "
-                + ("Continue picks up the same Claude session.\n\n" if sid else "It has no session id, so Retry starts it over.\n\n")
+                + ("Continue picks up the same session.\n\n" if sid else "It has no session id, so Retry starts it over.\n\n")
                 + (f"## Output so far\n\n{out_tail}\n\n" if out_tail.strip() else "")
                 + "## Brief\n\n"
-                + self.redact(redact(str(brief), self.api_key))
+                + self.redact(str(brief))
             )
-            atomic_write(self.dirs["failed"] / f.name, report)
+            atomic_write(self.dirs["failed"] / f.name, self.redact(report))
             f.unlink()
             side.unlink(missing_ok=True)
             append_ledger(self.ledger, f.stem, model, cost, 0.0, "interrupted")
@@ -1431,12 +1509,12 @@ class Sidecar:
         """Why no new job starts right now, in plain words ('' when jobs may start)."""
         if self.state["cap"] is None:
             return "No spend cap yet. Type one to start."
-        if not self.api_key:
+        if not self.has_key():
             return "No API key saved."
         if not self.started:
             return "Waiting for you to click Start."
-        if self.alert:
-            return "Paused: the API key was refused."
+        if all(self.provider_block(p) for p in PROVIDERS):
+            return "Replace the refused API key in Settings."
         if self.paused:
             return "Paused."
         if self.stopping:
@@ -1471,7 +1549,7 @@ class Sidecar:
         cap = self.state["cap"]
         self._cap_check()
         self.waiting_room = False
-        if cap is not None and self.api_key and self.started and not (self.paused or self.stopping or self.cap_reached):
+        if cap is not None and self.has_key() and self.started and not (self.paused or self.stopping or self.cap_reached):
             for f in self.queued_files():
                 try:
                     if not self._consider(f):
@@ -1494,9 +1572,11 @@ class Sidecar:
         except OSError:
             return True  # being written right now; next tick
         try:
-            job = parse_job(text, f.stem, self.cfg)
+            job = parse_job(text, f.stem, self.cfg, self.default_provider)
         except JobError as e:
             self._reject(f, str(e))
+            return True
+        if self.provider_block(job.provider):
             return True
         if len(self.running) >= self.state["parallel"]:
             return False  # jobs at once reached: nothing more starts this tick
@@ -1513,17 +1593,21 @@ class Sidecar:
             else:
                 self.cap_reached = True
             return False
-        # No per-job budget. The program still gets --max-budget-usd = the room left under the
-        # cap now, as a silent safety stop; Sidecar's own cap check stops jobs first.
+        # Claude receives the remaining room as a separate CLI safety stop.
         self._start(f, job, room)
         return True
 
     def _reject(self, f: Path, why: str) -> None:
         text = f.read_text(encoding="utf-8", errors="replace")
-        report = f"---\nid: {f.stem}\nresult: rejected\ncost_usd: 0\n---\nBad job file: {why}\n\n## File\n\n{redact(text, self.api_key)}"
-        atomic_write(self.dirs["failed"] / f.name, report)
+        report = f"---\nid: {f.stem}\nresult: rejected\ncost_usd: 0\n---\nBad job file: {why}\n\n## File\n\n{self.redact(text)}"
+        atomic_write(self.dirs["failed"] / f.name, self.redact(report))
         f.unlink()
         self.log(f"{f.stem}: rejected ({why})")
+
+    def _save_run(self, job: Job, sid: str, brief: str) -> None:
+        data = {"session_id": sid, "brief": self.redact(brief), "provider": job.provider,
+                "model": job.model, "effort": job.effort}
+        atomic_write(self._sidecar(job.id), json.dumps(data) + "\n")
 
     def _start(self, f: Path, job: Job, room: float) -> None:
         side = self._sidecar(job.id)
@@ -1535,21 +1619,21 @@ class Sidecar:
             history = str(self.dirs["history"] / f"{job.id}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.md")
             os.replace(old, history)
         if not job.resume:
-            atomic_write(self._brief_path(job.id), job.body)
-        atomic_write(side, json.dumps({"session_id": job.resume, "brief": brief}) + "\n")  # crash recovery reads this
+            atomic_write(self._brief_path(job.id), self.redact(job.body))
+        self._save_run(job, job.resume, brief)
         try:
             path = move_job(f, self.dirs["running"])
         except OSError:
             side.unlink(missing_ok=True)
             raise
-        run = Run(job=job, path=path, started=time.time(), room=room, key=self.api_key, brief=brief, history=history)
+        run = Run(job=job, path=path, started=time.time(), room=room, key=self.key_for(job.provider), brief=brief, history=history)
         run.outputs_mtime = {p: _mtime(self.repo / p) for p in job.outputs}
         run.live.session_id = job.resume
         try:
             if job.resume:
-                self.write_log(job.id, {"type": "sidecar", "text": self.redact(f"Continued the same Claude session. Your message:\n{job.body.strip()}")})
+                self.write_log(job.id, {"type": "sidecar", "run_start": True, "text": self.redact(f"Continued the same {job.provider} session. Your message:\n{job.body.strip()}")})
             else:
-                self.write_log(job.id, {"type": "sidecar", "text": "Started over from the brief." if history else "Job started.", "brief": self.redact(job.body)})
+                self.write_log(job.id, {"type": "sidecar", "run_start": True, "text": "Started over from the brief." if history else "Job started.", "brief": self.redact(job.body)})
         except OSError:
             pass
         run.thread = threading.Thread(target=self._run, args=(run,), daemon=True)
@@ -1612,6 +1696,14 @@ class Sidecar:
                 ev = None
             if not isinstance(ev, dict):
                 ev = {"type": "raw", "text": text[:MAX_LOG_LINE]}
+            if run.job.provider == "codex":
+                ev = codex.event(ev, run.job.model, run.codex_message, run.previous_usage)
+                if ev is None:
+                    continue
+                if ev["type"] == "assistant":
+                    for block in ev["message"]["content"]:
+                        if block["type"] == "text":
+                            run.codex_message = block["text"]
             if ev.get("type") == "stream_event":
                 # --include-partial-messages: keep only the usage of message_start / message_delta,
                 # cut down, so the log stays about the size it was. Text and tool deltas are dropped.
@@ -1629,7 +1721,7 @@ class Sidecar:
                 # On disk before feed() makes it live, so whoever sees the live id (a stop, the
                 # page, a crash restart) finds the same id in the sidecar.
                 try:
-                    atomic_write(self._sidecar(run.job.id), json.dumps({"session_id": sid, "brief": run.brief}) + "\n")
+                    self._save_run(run.job, sid, run.brief)
                 except OSError:
                     pass
             new = run.live.feed(ev, time.time())
@@ -1637,29 +1729,41 @@ class Sidecar:
                 self.write_log(run.job.id, ev)
             except OSError:
                 pass
+            if run.job.provider == "codex" and "codex_totals" in ev and run.live.session_id:
+                path = self.codex_home(run.job.id) / f"usage-{run.live.session_id}.json"
+                atomic_write(path, json.dumps(ev["codex_totals"]))
             for s in new:
                 self.note(run.job.id, run.job.title, s)
+
+    def codex_home(self, job_id: str) -> Path:
+        return self.root.resolve() / "codex" / hashlib.sha256(job_id.encode()).hexdigest()[:16]
 
     def _run(self, run: Run) -> None:
         tmp = self.dirs["tmp"]
         raw = {n: tmp / f"{run.job.id}.{n}" for n in ("in", "out", "err")}
         reader: LineReader | None = None
         try:
-            cmd = build_command(
-                self.claude_cmd,
-                run.job,
-                run.room,
-                self.permission_mode,
-                settings_path=self.job_settings,
-                cfg=self.cfg,
-            )
-            raw["in"].write_bytes((run.job.body + job_rules(self.cfg)).encode("utf-8"))
+            job = run.job
+            home = None
+            if job.provider == "codex":
+                home = self.codex_home(job.id)
+                if job.resume:
+                    usage = home / f"usage-{job.resume}.json"
+                    if usage.exists():
+                        run.previous_usage = json.loads(usage.read_text(encoding="utf-8"))
+                atomic_write(home / "config.toml", codex.config(self.cfg.locked_paths))
+                cmd = codex.command(self.codex_cmd, job.model, job.effort, job.resume)
+            else:
+                cmd = build_command(self.claude_cmd, job, run.room, self.permission_mode,
+                                    settings_path=self.job_settings, cfg=self.cfg)
+            env = child_env(run.key, job.provider, home)
+            raw["in"].write_bytes((job.body + job_rules(self.cfg, job.provider)).encode("utf-8"))
             extra = {} if os.name == "nt" else {"start_new_session": True}
             with raw["in"].open("rb") as fin, raw["out"].open("wb") as fout, raw["err"].open("wb") as ferr:
                 try:
-                    proc = subprocess.Popen(cmd, stdin=fin, stdout=fout, stderr=ferr, cwd=self.repo, env=child_env(self.api_key), **extra)
+                    proc = subprocess.Popen(cmd, stdin=fin, stdout=fout, stderr=ferr, cwd=self.repo, env=env, **extra)
                 except OSError as e:
-                    run.outcome, run.stderr = "error", f"could not start claude: {type(e).__name__}: {e.strerror or ''}"
+                    run.outcome, run.stderr = "error", f"could not start {job.provider}: {type(e).__name__}: {e.strerror or ''}"
                     return
             run.launched = True
             run.jobobj = self._make_job_object(proc)
@@ -1698,10 +1802,10 @@ class Sidecar:
             except Exception as e:
                 self.log(f"{run.job.id}: could not read the last events ({type(e).__name__})")
             try:
-                run.stdout = self.redact(redact(read_tail(raw["out"]), self.api_key))
-                run.stderr = self.redact(redact(read_tail(raw["err"]), self.api_key)) + (("\n" + run.stderr) if run.stderr else "")
+                run.stdout = self.redact(read_tail(raw["out"]))
+                run.stderr = self.redact(read_tail(raw["err"])) + (("\n" + run.stderr) if run.stderr else "")
             except Exception as e:
-                run.stderr = redact(f"{run.stderr}\ncould not read output: {type(e).__name__}: {e}", self.api_key)
+                run.stderr = self.redact(f"{run.stderr}\ncould not read output: {type(e).__name__}: {e}")
             for p in raw.values():
                 self._remove_raw(p)
 
@@ -1719,13 +1823,17 @@ class Sidecar:
                         self.log(f"{job_id}: fallback failed too ({type(e2).__name__}: {e2})")
 
     def _is_auth_error(self, run: Run, data: dict | None, text: str) -> bool:
+        if run.live.job_cost()[0] > 0:
+            return False
+        if run.job.provider == "codex" and re.search(r"\b401 Unauthorized\b", run.stderr + "\n" + text, re.I):
+            return True
         if data and _finite_number(data.get("total_cost_usd")) and data["total_cost_usd"] > 0:
             return False  # it spent, so the key worked
         return bool(run.live.auth_error or AUTH_ERROR_RE.search(run.stderr) or AUTH_ERROR_RE.search(text))
 
     def _finish(self, run: Run) -> None:
-        job, key = run.job, self.api_key
-        data = run.live.result or parse_result(run.stdout)
+        job, key = run.job, run.key
+        data = run.live.result or (parse_result(run.stdout) if job.provider == "claude" else None)
         if data is not None and data.get("type", "result") != "result":
             data = None  # stream-json without a result event: no report, no cost
         duration = time.time() - run.started
@@ -1747,6 +1855,8 @@ class Sidecar:
             cost, priced = run.live.job_cost()
         cost_source = "counted" if priced else "worst_case"
         cost_note = "counted from tokens" if priced else "counted from tokens; a model had no listed price, so the worst-case price was used"
+        if job.provider == "codex" and run.launched and not auth and not (data or {}).get("modelUsage"):
+            cost_note = "Codex did not report usage. This turn may have incurred uncounted charges"
         not_done = ""
         if passed:
             if NOT_DONE_RE.search(text or ""):
@@ -1784,9 +1894,12 @@ class Sidecar:
             "---",
             f"id: {job.id}",
             f"title: {job.title}",
+            f"provider: {job.provider}",
             f"model: {job.model}",
             f"effort: {job.effort}",
             f"lane: {job.lane}",
+            f"timeout_min: {job.timeout_min}",
+            f"outputs: {', '.join(job.outputs)}",
             f"result: {result}",
             f"reason: {reason}",
             f"cost_usd: {cost:.4f}" + (f" ({cost_note})" if cost_note else ""),
@@ -1820,7 +1933,7 @@ class Sidecar:
             self.save_state()
         try:
             with self.usage_file.open("a", encoding="utf-8", newline="\n") as f:
-                rec = {"time": datetime.now().isoformat(timespec="seconds"), "id": job.id, "title": self.redact(job.title), "model": job.model}
+                rec = {"time": datetime.now().isoformat(timespec="seconds"), "id": job.id, "title": self.redact(job.title), "provider": job.provider, "model": job.model}
                 rec.update({"cost": round(cost, 6), "priced": priced, "cost_source": cost_source, "cost_note": cost_note, "result": result, "tokens": tokens, "agents": agents, "duration_s": round(duration, 1)})
                 f.write(json.dumps(rec) + "\n")
         except OSError:
@@ -1836,13 +1949,9 @@ class Sidecar:
         self.note(job.id, job.title, f"{reason}. Charged ${cost:.2f}" + (f" ({cost_note})" if cost_note else ""))
         self.log(f"{job.id}: {result}, ${cost:.2f}, {duration:.0f}s")
         self._send_held(job, sid, result)
-        if auth:
-            self.paused = True
-            self.alert = (
-                f"The API key was refused (job {job.id}). Sidecar is paused and charged nothing for it. "
-                f"Replace the key on the page, then click Start (or run `{FORGET_KEY_CMD}` and start Sidecar again)."
-            )
-            self.log(f"{job.id}: authentication error, Sidecar paused")
+        if auth and run.key == self.key_for(job.provider):
+            self.refused.add(job.provider)
+            self.log(f"{job.id}: {self.provider_block(job.provider)}")
 
     def _finish_fallback(self, run: Run) -> None:
         """_finish crashed: charge what it spent (if not yet charged) and move the job out of running/."""
@@ -1851,7 +1960,7 @@ class Sidecar:
         note = "counted from tokens" if how == "counted" else "counted from tokens at the worst-case price"
         sid = run.live.session_id if SESSION_RE.match(run.live.session_id or "") else ""
         report = (
-            f"---\nid: {job.id}\ntitle: {job.title}\nmodel: {job.model}\neffort: {job.effort}\nlane: {job.lane}\n"
+            f"---\nid: {job.id}\ntitle: {job.title}\nprovider: {job.provider}\nmodel: {job.model}\neffort: {job.effort}\nlane: {job.lane}\n"
             f"result: error\nreason: {RESULT_WORDS['error']}\n"
             f"cost_usd: {cost:.4f} ({note}, Sidecar failed writing the report)\nsession_id: {sid}\n"
             f"finished: {datetime.now().isoformat(timespec='seconds')}\n---\n\n"
@@ -1860,7 +1969,7 @@ class Sidecar:
             + "\n\n## Brief\n\n"
             + (run.brief or job.body)
         )
-        atomic_write(self.dirs["failed"] / f"{job.id}.md", self.redact(redact(report, self.api_key)))
+        atomic_write(self.dirs["failed"] / f"{job.id}.md", self.redact(report))
         for p in (run.path, self._sidecar(job.id)):
             p.unlink(missing_ok=True)
         if not run.charged:
@@ -1939,24 +2048,30 @@ class Sidecar:
         dest = self.dirs["queue"] / f"{job_id}.md"
         if dest.exists() or job_id in self.running:
             raise ValueError("that job is already queued or running")
-        lines = ["---", f"model: {meta['model']}", f"effort: {meta['effort']}", f"lane: {meta['lane']}", f"title: {meta['title']}"]
+        lines = ["---", f"provider: {meta['provider']}", f"model: {meta['model']}", f"effort: {meta['effort']}", f"lane: {meta['lane']}", f"title: {meta['title']}"]
         if resume:
             lines.append(f"resume: {resume}")
+        if not resume and meta.get("outputs"):
+            lines.append(f"outputs: {meta['outputs']}")
         if meta.get("timeout_min"):
             lines.append(f"timeout_min: {meta['timeout_min']}")
         lines += ["---", body.rstrip() + "\n"]
-        atomic_write(dest, "\n".join(lines))
+        atomic_write(dest, self.redact("\n".join(lines)))
         return dest
 
     def _job_meta(self, info: dict) -> dict:
         m = info["meta"]
         meta = {"model": m.get("model", ""), "effort": m.get("effort", ""), "lane": m.get("lane", ""), "title": m.get("title", "")}
-        if meta["model"] not in MODELS or meta["effort"] not in EFFORTS or meta["lane"] not in self.cfg.lanes or not meta["title"]:
+        meta["timeout_min"] = m.get("timeout_min")
+        meta["outputs"] = m.get("outputs")
+        provider = meta["provider"] = m.get("provider", "claude")
+        if (provider not in PROVIDERS or meta["model"] not in PROVIDER_MODELS[provider]
+                or meta["effort"] not in PROVIDER_EFFORTS[provider] or meta["lane"] not in self.cfg.lanes or not meta["title"]):
             raise ValueError("this job's report has no model, effort, lane or title, so it cannot be run again")
         return meta
 
     def retry(self, job_id: str) -> None:
-        """Queue the job's brief again. It starts over (a new Claude session)."""
+        """Queue the job's brief again. It starts over (a fresh session)."""
         info = self.job_info(job_id)
         if not info:
             raise ValueError("no finished job with that id")
@@ -1967,7 +2082,7 @@ class Sidecar:
         self.note(job_id, info["meta"].get("title", ""), "Queued again from the start (Retry).")
 
     def continue_job(self, job_id: str, message: str = "") -> None:
-        """Queue a turn in the same Claude session (claude --resume). Same cap, lanes and rules."""
+        """Queue a turn in the same provider session. Same cap, lanes and rules."""
         info = self.job_info(job_id)
         if not info:
             raise ValueError("no finished job with that id")
@@ -2064,8 +2179,11 @@ class Sidecar:
         out += ["## Its last messages", ""] + ([f"- {_short(t, 600)}" for t in live.texts[-3:]] or ["(none)"]) + [""]
         out += ["## Files it touched (from its Edit and Write calls)", ""] + ([f"- {p}" for p in live.files] or ["(none recorded)"])
         out += ["", "Files changed by shell commands are not in this list.", ""]
-        out += ["## Session", "", f"Claude session id: {sid or '(none: Retry starts over)'}"]
-        if sid:
+        provider = run.job.provider if run else info["meta"].get("provider", "claude")
+        out += ["## Session", "", f"{provider.capitalize()} session id: {sid or '(none: Retry starts over)'}"]
+        if sid and provider == "codex":
+            out.append(f"Continue in Sidecar with job ID {job_id}, provider: codex and resume: {sid}.")
+        elif sid:
             out.append(f"Continue it with: claude --resume {sid}")
         out += [f"Full log: {self.log_path(job_id)}", ""]
         return self.redact("\n".join(out))
@@ -2087,6 +2205,7 @@ class Sidecar:
                 {
                     "id": p.stem,
                     "title": self.redact(meta.get("title", p.stem)),
+                    "provider": meta.get("provider", "claude"),
                     "model": meta.get("model", ""),
                     "result": result,
                     "reason": meta.get("reason") or RESULT_WORDS.get(result, result),
@@ -2159,9 +2278,9 @@ class Sidecar:
         }
 
     def status_word(self) -> str:
-        if self.alert:
+        if self.refused and all(self.provider_block(p) for p in PROVIDERS):
             return "bad key"
-        if self.state["cap"] is None or not self.api_key:
+        if self.state["cap"] is None or not self.has_key():
             return "needs setup"
         if not self.started:
             return "ready"
@@ -2193,6 +2312,7 @@ class Sidecar:
                 {
                     "id": r.job.id,
                     "title": self.redact(r.job.title),
+                    "provider": r.job.provider,
                     "model": live.model or r.job.model,
                     "effort": r.job.effort,
                     "lane": r.job.lane,
@@ -2213,8 +2333,8 @@ class Sidecar:
         queued = []
         for f in self.queued_files():
             try:
-                j = parse_job(f.read_text(encoding="utf-8", errors="replace"), f.stem, self.cfg)
-                queued.append({"id": f.stem, "title": self.redact(j.title), "model": j.model, "lane": j.lane, "continue": bool(j.resume)})
+                j = parse_job(f.read_text(encoding="utf-8", errors="replace"), f.stem, self.cfg, self.default_provider)
+                queued.append({"id": f.stem, "title": self.redact(j.title), "provider": j.provider, "blocked": self.provider_block(j.provider), "model": j.model, "lane": j.lane, "continue": bool(j.resume)})
             except (JobError, OSError):
                 queued.append({"id": f.stem, "title": self.redact(f.stem), "model": "?", "lane": "?", "continue": False})
         jobs = self.jobs()
@@ -2222,7 +2342,9 @@ class Sidecar:
         return {
             "status": self.status_word(),
             "blocked": self.blocked_reason(),
-            "key_saved": bool(self.api_key),
+            "key_saved": self.has_key(),
+            "default_provider": self.default_provider,
+            "providers": {p: {"saved": bool(self.key_for(p)), "refused": p in self.refused} for p in PROVIDERS},
             "cap": cap,
             "parallel": self.state["parallel"],
             "spent": round(self.spent, 4),
@@ -2240,7 +2362,7 @@ class Sidecar:
             "counts": {"queued": len(queued), "running": len(workers), "done": sum(1 for j in jobs if j["ok"]), "failed": sum(1 for j in jobs if not j["ok"])},
             "activity": [dict(a) for a in list(self.activity)[-150:]][::-1],
             "message": self.redact(self.message),
-            "alert": self.redact(self.alert),
+            "alert": " ".join(self.provider_block(p) for p in sorted(self.refused)),
             "root": str(self.root),
         }
 
@@ -2259,6 +2381,13 @@ class KeyVault:
         self.service = service
         self.user = user
         self._backend = backend
+
+    def for_provider(self, provider: str) -> KeyVault:
+        if provider == "claude":
+            return self
+        if provider != "codex":
+            raise ValueError("provider must be claude or codex")
+        return KeyVault(self.service, "openai_api_key", self._backend)
 
     def _kr(self):
         if self._backend is not None:
@@ -2346,11 +2475,12 @@ def _project_arg(s: str) -> Path:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="sidecar",
-        description="Run queued job files as headless runs of the Claude Code program on your own API key, under one spend cap. "
+        description="Run queued job files as Claude Code or Codex sessions on your own API keys, under one spend cap. "
         "Opens a page on 127.0.0.1.",
     )
     ap.add_argument("--project", type=_project_arg, default=None, help="project folder the jobs work in (default: the current folder)")
-    ap.add_argument("--forget-key", action="store_true", help="delete the saved API key from the system keyring and exit")
+    ap.add_argument("--forget-key", nargs="?", const="claude", choices=PROVIDERS, help="delete one saved API key (default Claude) and exit")
+    ap.add_argument("--codex-cmd", help="command used in place of codex")
     ap.add_argument("--dry-run", action="store_true", help="run 3 sample jobs on a fake program in a temp folder, print the result, exit")
     ap.add_argument("--claude-cmd", help="command used in place of `claude` (tests and --dry-run use a stub)")
     ap.add_argument("--permission-mode", default=DEFAULT_PERMISSION_MODE, help=f"claude --permission-mode for jobs (default {DEFAULT_PERMISSION_MODE})")
@@ -2365,7 +2495,7 @@ def main(argv: list[str] | None = None) -> int:
     vault = KeyVault()
     if args.forget_key:
         try:
-            print("Key removed from the system keyring." if vault.delete() else "No saved key found.")
+            print("Key removed from the system keyring." if vault.for_provider(args.forget_key).delete() else "No saved key found.")
             return 0
         except KeyVaultError as e:
             print(f"Keyring error: {e}")
@@ -2386,6 +2516,7 @@ def main(argv: list[str] | None = None) -> int:
         root=project / STATE_DIR_NAME,
         port=args.port,
         vault=vault,
+        codex_cmd=_split_cmd(args.codex_cmd) if args.codex_cmd else None,
         claude_cmd=claude_cmd or _default_claude(),
         cfg=cfg,
         permission_mode=args.permission_mode,

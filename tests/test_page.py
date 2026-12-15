@@ -188,3 +188,46 @@ def test_lock_left_by_a_dead_sidecar_does_not_block_the_next_start(tmp_path):
     lock = server.InstanceLock(tmp_path)
     assert lock.acquire()
     lock.release()
+
+
+def test_provider_key_isolation_and_settings(live):
+    app, vault, _ = live
+    openai = "sk-fake-openai-99999"
+    assert req(app, "POST", "/api/setup/key", {"provider": "codex", "key": openai})[0] == 200
+    assert vault.get() is None and vault.for_provider("codex").get() == openai
+    assert req(app, "POST", "/api/cap", {"cap": 5})[0] == 200
+    assert req(app, "POST", "/api/start", {})[0] == 200
+    assert app.state()["default_provider"] == "codex"
+    assert req(app, "POST", "/api/setup/key", {"key": KEY})[0] == 200
+    assert req(app, "POST", "/api/provider", {"provider": "claude"})[0] == 200
+    assert req(app, "POST", "/api/setup/key", {"provider": "codex", "key": KEY})[0] == 400
+    for action in ("setup/key", "forget", "provider"):
+        for bad in ("unknown", None, []):
+            assert req(app, "POST", "/api/" + action, {"provider": bad, "key": KEY})[0] == 400
+    body = req(app, "GET", "/api/state")[2]
+    assert openai.encode() not in body and KEY.encode() not in body
+    assert all(p["saved"] for p in json.loads(body)["providers"].values())
+    assert req(app, "POST", "/api/forget", {"provider": "codex"})[0] == 200
+    assert vault.get() == KEY and vault.for_provider("codex").get() is None
+    assert app.state()["started"] and app.state()["default_provider"] == "claude"
+
+
+def test_session_actions_validate_and_keep_provider(live):
+    app, _, _ = live
+    meta = "---\nid: x\nprovider: codex\nmodel: gpt-5.4-mini\neffort: high\nlane: main\ntitle: Job\ntimeout_min: 7\noutputs: docs/test.md\nsession_id: thread1\n---\n"
+    core.atomic_write(app.w.dirs["done"] / "x.md", meta + "\n## Brief\n\nOriginal task\n")
+    for action in ("continue", "retry"):
+        for bad in ("../x", None, [], "missing"):
+            assert req(app, "POST", "/api/" + action, {"id": bad, "message": "go"})[0] == 400
+    for message in ("", None, 9, "x" * 20001):
+        assert req(app, "POST", "/api/continue", {"id": "x", "message": message})[0] == 400
+    assert req(app, "POST", "/api/continue", {"id": "x", "message": "More"})[0] == 200
+    queued = app.w.dirs["queue"] / "x.md"
+    job = core.parse_job(queued.read_text())
+    assert job.resume == "thread1" and job.body.strip() == "More" and job.provider == "codex"
+    assert req(app, "POST", "/api/retry", {"id": "x"})[0] == 400
+    queued.unlink()
+    assert req(app, "POST", "/api/retry", {"id": "x"})[0] == 200
+    job = core.parse_job(queued.read_text())
+    assert not job.resume and job.body.strip() == "Original task" and job.provider == "codex"
+    assert job.timeout_min == 7 and job.outputs == ("docs/test.md",)

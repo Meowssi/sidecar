@@ -1,9 +1,13 @@
 # Copy this file to sidecar.toml in your project folder and change what you need.
-# Every setting is optional. With no sidecar.toml, jobs may read and edit files in the project
-# folder and run no shell commands. Unknown settings stop Sidecar from starting (no guessing).
+# Every setting is optional. Unknown settings stop Sidecar from starting.
+# Settings on the page can override this for jobs without a provider or model.
+default_provider = "claude"  # claude or codex
+codex_model = "gpt-5.4-mini"  # or gpt-5.3-codex
+codex_effort = "medium"  # low, medium, high, xhigh
 
 # Shell commands jobs may run without asking. `*` matches any text; a trailing " *" also
-# matches the bare command. Everything not listed is refused.
+# matches the bare command. Claude enforces these tool rules. For Codex this list
+# is an instruction in the brief. Its permission profile controls filesystem access.
 allowed_commands = [
     "python -m pytest *",
     "npm test *",
@@ -12,7 +16,7 @@ allowed_commands = [
 # Paths jobs may never change, on top of the built-in list (.git, .claude, CLAUDE.md,
 # .mcp.json, sidecar.toml and the .sidecar folder are always locked).
 locked_paths = [
-    "secrets/**",
+    "/secrets/**",  # anchored paths work with Windows read-only rules
     "/package-lock.json",
 ]
 
@@ -21,7 +25,7 @@ rules = """
 Run the tests after every change and say in your report whether they passed.
 """
 
-# Used when a job file does not say. Models: opus, sonnet, haiku, fable.
+# Claude defaults. Models: opus, sonnet, haiku, fable.
 # Efforts: low, medium, high, xhigh, max.
 default_model = "sonnet"
 default_effort = "medium"

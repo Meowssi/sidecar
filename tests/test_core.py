@@ -477,3 +477,153 @@ def test_usage_totals_time_and_tokens_in_and_out(tmp_path):
     assert a["runs"] == 2 and a["seconds"] == 42.5 and a["in"] == 117 and a["out"] == 11 and a["cost"] == 0.75
     b = next(j for j in u["per_job"] if j["id"] == "b")
     assert b["cost"] == 0.0 and b["worst_case"] is True and b["seconds"] == 0.0
+
+
+FAKE_CODEX = [sys.executable, str(ROOT / "tests" / "fake_codex.py")]
+OPENAI = "sk-test-only-openai-0123456789"
+CODEX_COST = (6000 * 0.75 + 4000 * 0.075 + 1000 * 4.50) / 1_000_000
+
+
+def codex_job(body="Work"):
+    return f"---\nprovider: codex\ntitle: Document exports\n---\n{body}\n"
+
+
+def test_provider_routing(tmp_path):
+    (tmp_path / "sidecar.toml").write_text('default_provider="codex"\ncodex_model="gpt-5.3-codex"\ncodex_effort="high"\n')
+    cfg = core.load_config(tmp_path)
+    bare = "---\ntitle: Test\n---\nDo it."
+    job = core.parse_job(bare, cfg=cfg)
+    assert (job.provider, job.model, job.effort) == ("codex", "gpt-5.3-codex", "high")
+    assert core.parse_job(job_text(), cfg=cfg).provider == "claude"
+    assert core.parse_job(job_text(model="gpt-5.4-mini")).provider == "codex"
+    assert core.parse_job(codex_job(), cfg=cfg, default_provider="claude").provider == "codex"
+    for bad in ("provider: other", "provider: codex\nmodel: sonnet", "provider: codex\neffort: max",
+                "provider: claude\nmodel: gpt-5.4-mini", "resume: --last"):
+        with pytest.raises(core.JobError):
+            core.parse_job(bare.replace("title:", bad + "\ntitle:"))
+    w = make(tmp_path)
+    drop(w, "bare", bare)
+    assert w.page_state()["queued"][0]["provider"] == "claude"
+    w.set_provider("codex")
+    assert make(tmp_path).page_state()["queued"][0]["provider"] == "codex"
+
+
+def test_parallel_sessions_and_cost(tmp_path, monkeypatch):
+    for name in ("OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"):
+        monkeypatch.setenv(name, "dummy-inherited")
+    env = core.child_env(KEY)
+    assert env["ANTHROPIC_API_KEY"] == KEY
+    assert "OPENAI_API_KEY" not in env and "CODEX_API_KEY" not in env
+    w = make(tmp_path, codex_cmd=FAKE_CODEX, openai_key=OPENAI)
+    drop(w, "c", job_text(body="FAKE steps=1 sleep=0.6"))
+    drop(w, "x", codex_job())
+    w.tick()
+    assert {r["provider"] for r in w.page_state()["workers"]} == {"claude", "codex"}
+    w.set_key("sk-new-fake", "codex")
+    run_until_idle(w)
+    assert w.spent == pytest.approx(CODEX_COST + sonnet_steps(1))
+    assert {j["provider"] for j in w.jobs() if j["ok"]} == {"codex", "claude"}
+    info = w.job_info("x")
+    assert info["tokens"]["in"] == 10000 and info["tokens"]["cache_read"] == 4000
+    assert info["tokens"]["out"] == 1000
+    assert info["meta"]["session_id"] != w.job_info("c")["meta"]["session_id"]
+    assert "docs/export.md" in w.handover("x") and "Codex session" in w.handover("x")
+    assert "[REDACTED]" in info["sections"]["Report"]
+    for f in w.root.rglob("*"):
+        if f.is_file():
+            assert OPENAI.encode() not in f.read_bytes()
+    assert OPENAI not in json.dumps(w.page_state())
+
+
+def test_codex_resume_charges_only_new_usage_and_retry_is_fresh(tmp_path):
+    w = make(tmp_path, codex_cmd=FAKE_CODEX, openai_key=OPENAI)
+    drop(w, "x", codex_job())
+    run_until_idle(w)
+    sid = w.job_info("x")["meta"]["session_id"]
+    w = make(tmp_path, codex_cmd=FAKE_CODEX, openai_key=OPENAI, cap=None)
+    w.continue_job("x", "Continue")
+    assert w.page_state()["queued"][0]["provider"] == "codex"
+    run_until_idle(w)
+    assert w.job_info("x")["meta"]["session_id"] == sid
+    assert w.job_info("x")["tokens"]["in"] == 10000
+    assert w.spent == pytest.approx(2 * CODEX_COST)
+    w.retry("x")
+    run_until_idle(w)
+    assert w.job_info("x")["meta"]["session_id"] != sid
+    assert w.spent == pytest.approx(3 * CODEX_COST)
+
+
+def test_unavailable_provider_does_not_block_other_jobs(tmp_path):
+    w = make(tmp_path, codex_cmd=FAKE_CODEX)
+    drop(w, "a", codex_job("refused"))
+    drop(w, "b", job_text())
+    wait_for(lambda: bool(w.job_info("b")), w)
+    assert w.page_state()["queued"][0]["blocked"]
+    w.set_key(OPENAI, "codex")
+    run_until_idle(w)
+    assert w.job_info("a")["meta"]["result"] == "auth_error"
+    assert w.refused == {"codex"} and not w.paused
+    drop(w, "c", codex_job())
+    drop(w, "d", job_text())
+    wait_for(lambda: bool(w.job_info("d")), w)
+    assert w.page_state()["queued"][0]["id"] == "c"
+    w.set_key("sk-replacement-fake", "codex")
+    run_until_idle(w)
+    assert w.job_info("c")["meta"]["result"] == "pass"
+
+
+def test_stop_codex_independently_and_keep_session(tmp_path):
+    w = make(tmp_path, codex_cmd=FAKE_CODEX, openai_key=OPENAI)
+    drop(w, "a", codex_job("wait"))
+    drop(w, "b", job_text(body="FAKE sleep=1"))
+    wait_for(lambda: "a" in w.running and w.running["a"].live.session_id, w)
+    assert w.stop_job("a")
+    run_until_idle(w)
+    assert w.job_info("b")["meta"]["result"] == "pass"
+    meta = w.job_info("a")["meta"]
+    assert meta["result"] == "stopped" and meta["session_id"] and "uncounted" in meta["cost_usd"]
+
+
+def test_codex_usage_required_and_shared_limit(tmp_path):
+    w = make(tmp_path, codex_cmd=FAKE_CODEX, openai_key=OPENAI, cap=1)
+    w.set_parallel(1)
+    drop(w, "a", codex_job())
+    w.tick()
+    drop(w, "b", job_text())
+    assert w.lane_count("main") == 1
+    wait_for(lambda: not w.running, w)
+    assert w.cap_reached and w.page_state()["queued"][0]["provider"] == "claude"
+    w.set_cap(10)
+    drop(w, "bad", codex_job("broken"))
+    run_until_idle(w)
+    assert w.job_info("bad")["meta"]["result"] == "fail"
+    assert w.job_info("b")["meta"]["result"] == "pass"
+
+
+def test_codex_config_protects_state_and_anchored_paths():
+    import tomllib
+
+    config = tomllib.loads(core.codex.config(("/secrets/**", "/package-lock.json")))
+    assert config["approval_policy"] == "never"
+    paths = config["permissions"]["sidecar"]["filesystem"][":workspace_roots"]
+    assert paths["."] == "write" and paths[".sidecar"] in {"deny", "read"}
+    assert all(paths[p] == "read" for p in ("secrets", "package-lock.json", ".git", "sidecar.toml"))
+    assert "*KEY*" in config["shell_environment_policy"]["exclude"]
+
+
+def test_codex_restart_preserves_dispatched_runner(tmp_path):
+    w = make(tmp_path, codex_cmd=FAKE_CODEX, openai_key=OPENAI)
+    w.set_provider("codex")
+    drop(w, "x", "---\ntitle: Untagged\n---\nwait")
+    wait_for(lambda: "x" in w.running and w.running["x"].live.session_id, w)
+    run = w.running["x"]
+    sid = run.live.session_id
+    w.set_provider("claude")
+    w.stop_job("x")
+    run.thread.join(15)
+    w2 = make(tmp_path, cap=None)
+    meta = w2.job_info("x")["meta"]
+    assert meta["result"] == "interrupted" and meta["session_id"] == sid
+    assert meta["provider"] == "codex" and meta["model"] == "gpt-5.4-mini"
+    w2.continue_job("x")
+    assert w2.page_state()["queued"][0]["provider"] == "codex"

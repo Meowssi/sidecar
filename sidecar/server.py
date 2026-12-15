@@ -33,7 +33,7 @@ TOKEN_HEADER = "X-Sidecar-Token"
 
 # The only things the page can ask for: the first-run steps (key, cap), jobs at once, the top-bar
 # buttons and stopping one job. Nothing else is an action; Sidecar never writes outside .sidecar/ for the page.
-ACTIONS = ("setup/key", "forget", "cap", "parallel", "start", "pause", "quit", "stop_job")
+ACTIONS = ("setup/key", "forget", "provider", "cap", "parallel", "start", "pause", "quit", "stop_job", "continue", "retry")
 
 
 class LocalServer(ThreadingHTTPServer):
@@ -115,7 +115,7 @@ class App:
         s["quitting"] = self.quit.is_set()
         s["project"] = str(self.w.repo)
         s["prices_date"] = W.PRICES_DATE
-        # The "Get set up" button copies this; absolute paths so a Claude session can act on it as is.
+        # The "Get set up" button copies this; absolute paths so a coding session can act on it as is.
         s["setup_prompt"] = W.setup_prompt(self.w.repo, self.w.root, f"http://127.0.0.1:{self.port}")
         return s
 
@@ -124,23 +124,36 @@ class App:
             raise LookupError(name)
         w = self.w
         with self.lock:
+            if name == "provider":
+                w.set_provider(body.get("provider"))
+                return {"ok": True}
+            if name in ("setup/key", "forget"):
+                provider = body.get("provider", "claude")
+                vault = self.vault.for_provider(provider)
             if name == "setup/key":
-                key = str(body.get("key") or "").strip()
+                if not isinstance(body.get("key"), str):
+                    raise ValueError("paste the whole key, with no spaces")
+                key = body["key"].strip()
                 if not key or len(key) > 500 or any(c.isspace() for c in key):
                     raise ValueError("paste the whole key, with no spaces")
-                self.vault.set(key)
-                w.set_key(key)
-                w.alert = ""
-                warn = "" if key.startswith("sk-ant-") else " It does not look like an Anthropic API key (sk-ant-...); check it."
-                w.log("API key saved." + warn)
-                return {"ok": True, "message": "Key saved." + warn}
+                if (provider == "codex" and key.startswith("sk-ant-")) or (
+                        provider == "claude" and key.startswith("sk-") and not key.startswith("sk-ant-")):
+                    raise ValueError("This looks like a key for the other provider. Check the selected provider.")
+                first = not w.has_key()
+                vault.set(key)
+                w.set_key(key, provider)
+                if first and w.state["provider"] is None and provider != w.default_provider:
+                    w.set_provider(provider)
+                w.log(f"{provider.capitalize()} API key saved.")
+                return {"ok": True, "message": f"{provider.capitalize()} key saved."}
             if name == "forget":
-                if w.running:
-                    raise ValueError("stop the running jobs first; they use the key")
-                self.vault.delete()
-                w.set_key(None)
-                w.started = False
-                w.log("API key forgotten. Nothing runs until a new key is saved and you click Start.")
+                if any(r.job.provider == provider for r in w.running.values()):
+                    raise ValueError(f"stop the running {provider} jobs first")
+                vault.delete()
+                w.set_key(None, provider)
+                if not w.has_key():
+                    w.started = False
+                w.log(f"{provider.capitalize()} API key forgotten.")
                 return {"ok": True}
             if name == "cap":
                 try:
@@ -157,18 +170,29 @@ class App:
                     n = int(n)
                 w.set_parallel(n)  # ValueError (shown to the page) unless a whole number 1-10
                 return {"ok": True}
-            if name == "start":  # also resumes after Pause or a refused key
-                if w.state["cap"] is None or not w.api_key:
+            if name == "start":  # also resumes after Pause
+                if w.state["cap"] is None or not w.has_key():
                     raise ValueError(w.blocked_reason())
                 w.started = True
                 w.paused = False
-                w.alert = ""
                 w.log("Started. Jobs in the queue run now.")
                 return {"ok": True}
             if name == "pause":
                 w.paused = True
                 w.log("Paused: no new jobs start. Running jobs carry on.")
                 return {"ok": True}
+            if name in ("continue", "retry"):
+                job_id = body.get("id")
+                if not isinstance(job_id, str) or not W.SESSION_RE.fullmatch(job_id):
+                    raise ValueError("invalid job id")
+                if name == "continue":
+                    message = body.get("message")
+                    if not isinstance(message, str) or not message.strip():
+                        raise ValueError("type a follow-up message")
+                    w.continue_job(job_id, message)
+                else:
+                    w.retry(job_id)
+                return {"ok": True, "message": "Job queued."}
             if name == "stop_job":
                 job_id = str(body.get("id") or "")
                 if not W.SESSION_RE.match(job_id) or not w.stop_job(job_id):
@@ -342,6 +366,7 @@ def serve(
     open_browser: bool = True,
     ready: threading.Event | None = None,
     app_out: list | None = None,
+    codex_cmd: list[str] | None = None,
 ) -> int:
     project = Path(project)
     root = Path(root) if root else project / W.STATE_DIR_NAME
@@ -361,12 +386,17 @@ def serve(
         except OSError:
             print(f"Port {port} on 127.0.0.1 is taken by another program. Start Sidecar with --port <another number>.")
             return 1
-        try:
-            key = vault.get()
-        except W.KeyVaultError as e:
-            print(f"Keyring error: {e}")
-            key = None
-        w = W.Sidecar(root=root, repo=project, claude_cmd=claude_cmd, api_key=key or "", cfg=cfg, permission_mode=permission_mode, started=False)
+        keys = {}
+        for provider in W.PROVIDERS:
+            try:
+                keys[provider] = vault.for_provider(provider).get() or ""
+            except W.KeyVaultError as e:
+                print(f"{provider.capitalize()} keyring error: {e}")
+                keys[provider] = ""
+        w = W.Sidecar(root=root, repo=project, claude_cmd=claude_cmd, api_key=keys["claude"],
+                      openai_key=keys["codex"], cfg=cfg, permission_mode=permission_mode, started=False)
+        if codex_cmd:
+            w.codex_cmd = codex_cmd
         real_port = httpd.server_address[1]
         app = App(w, vault, real_port)
         httpd.RequestHandlerClass = make_handler(app)
