@@ -17,7 +17,6 @@ classifiers = [
 ]
 dependencies = ["keyring>=24"]
 
-# TODO: fill in the repository URL before publishing.
 [project.urls]
 Homepage = "https://github.com/Meowssi/sidecar"
 Issues = "https://github.com/Meowssi/sidecar/issues"

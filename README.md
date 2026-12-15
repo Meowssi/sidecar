@@ -64,7 +64,6 @@ Then click **Start**.
 
 Paste this into Claude Code or any coding agent:
 
-<!-- TODO: put the real repository URL in the prompt below. -->
 ```text
 Clone https://github.com/Meowssi/sidecar, check that Python 3.11 or newer and the "claude" command are installed, run "pip install ." and start it with "python -m sidecar" in my project folder, then open http://127.0.0.1:7840 and walk me through the three setup steps. Never read, print or upload my API key or anything inside the .sidecar/ folder.
 ```
