@@ -2,7 +2,7 @@
 <h1 align="center">Sidecar</h1>
 
 <p align="center">
-  Runs coding jobs in the background on your own API key, under one spend cap, from a local page.
+  Run Claude Code and Codex jobs together from a local page with one spend cap.
 </p>
 
 <p align="center">
@@ -18,61 +18,86 @@
 
 ## Why
 
-- Hand jobs off and pay for them with your own Anthropic API billing, while your normal Claude session keeps running.
-- One spend cap for everything. No job starts without it, and running jobs stop when it is reached.
-- Real counts: tokens and cost per job, measured as the job runs.
-
-> [!NOTE]
-> Unofficial. Not affiliated with or endorsed by Anthropic. Sidecar starts the Claude Code
-> program that you install yourself, with your own API key. Every job is billed to that key.
+- Give Claude Code and Codex separate jobs in the same project. Use either one or both.
+- See progress, reports and token costs together. Continue a conversation or retry from scratch.
+- Apply one spend cap to all reported usage. Codex reports at the end of a turn, so a turn can exceed the cap.
 
 ## Quick start
 
-Needs Python 3.11 or newer, the Claude Code program on your PATH (the `claude` command) and an
-API key from the Anthropic Console.
+Install Python 3.11 or newer and the CLI for each runner you want to use.
+Put the CLI on PATH and get the corresponding API key.
+
+| Runner | Command | Billing |
+| --- | --- | --- |
+| Claude Code | `claude` | Anthropic API key |
+| [Codex CLI](https://developers.openai.com/codex/noninteractive/) | `codex` | OpenAI API key |
+
+Sidecar is independent of Anthropic and OpenAI. Jobs use API billing. A ChatGPT or Claude
+subscription alone does not cover them. The Codex integration targets CLI
+0.177.4 with JSON output and permission profiles.
 
 ```sh
 pip install .
 python -m sidecar
 ```
 
-Then open http://127.0.0.1:7840 (Sidecar opens it for you). On Windows you can double-click
-`sidecar.cmd` instead; on macOS and Linux, `sidecar.sh`. Put a copy of the launcher in your
-project folder: Sidecar works on the folder it starts in.
+Open http://127.0.0.1:7840. Sidecar opens it for you. Use `sidecar.cmd` on
+Windows or `sidecar.sh` on macOS and Linux to launch in the current folder.
 
-On the page:
+1. Select Anthropic or OpenAI and paste the corresponding key. Settings lets
+   you add the other key. Each has a separate system keyring entry shared
+   across projects on this account.
+2. Set a spend cap in dollars. In Settings, choose the default runner for this
+   project. A change applies to waiting jobs without a provider or model.
+3. Click **Get set up** and paste the copied message into Claude Code or
+   Codex, or write the job files yourself.
+4. Click **Start**. A missing or refused key holds jobs for that runner until
+   you save a working key. Other jobs can proceed.
 
-1. Paste your API key. It goes into your system keyring and is never shown again.
-2. Set a spend cap in dollars.
-3. Click **Get set up** and paste the copied message into your Claude session. It tells that
-   session where to put jobs.
+### Run both at once
 
-Then click **Start**.
+Use [these two example jobs](docs/providers.md) with different filenames
+under `.sidecar/queue/`. Put `provider: claude` in one job's front matter
+and `provider: codex` in the other. Keep at least two slots free in **Jobs at
+once** and in the lane. Both processes edit the same working tree. Assign
+different files or serialize overlapping jobs in a one-slot lane.
+
+| Provider | Models | Effort |
+| --- | --- | --- |
+| `claude` | `sonnet` (default), `opus`, `haiku`, `fable` | low, medium, high, xhigh, max |
+| `codex` | `gpt-5.4-mini` (default), `gpt-5.3-codex` | low, medium, high, xhigh |
+
+Both default to medium effort. An explicit model selects its runner when
+`provider` is omitted. Existing Claude model names keep working. Select a
+finished job and send a follow-up with **Continue** to reuse its session.
+**Retry** starts the original brief again on the same runner. To change
+providers, copy a hand-over into a new job.
 
 | Want | Run |
 | --- | --- |
 | Another project folder | `python -m sidecar --project path/to/project` |
 | Another port | `python -m sidecar --port 8000` |
 | A look around with no key and no spending | `python -m sidecar --dry-run` |
-| Remove the saved key | `python -m sidecar --forget-key` |
+| Remove the Anthropic key | `python -m sidecar --forget-key` |
+| Remove the OpenAI key | `python -m sidecar --forget-key codex` |
 
 ### Hand it to an AI agent
 
 Paste this into Claude Code or any coding agent:
 
 ```text
-Clone https://github.com/Meowssi/sidecar, check that Python 3.11 or newer and the "claude" command are installed, run "pip install ." and start it with "python -m sidecar" in my project folder, then open http://127.0.0.1:7840 and walk me through the three setup steps. Never read, print or upload my API key or anything inside the .sidecar/ folder.
+Clone https://github.com/Meowssi/sidecar, check that Python 3.11 or newer and my chosen CLI (claude or codex) are installed, run "pip install ." and start it with "python -m sidecar" in my project folder, then open http://127.0.0.1:7840 and walk me through the setup steps. Never read, print or upload my API key or anything inside the .sidecar/ folder.
 ```
 
 Agents working on the code itself should read [AGENTS.md](AGENTS.md) first.
 
 ## How it works
 
-- **Queue folder.** A job is a short text file in `.sidecar/queue/`. Your Claude session writes
+- **Queue folder.** A job is a short text file in `.sidecar/queue/`. Your coding session writes
   them after **Get set up**, or you write them yourself. The format is in
   `.sidecar/README-for-claude.md` (rewritten each time Sidecar starts) and
   `sidecar/job_template.md`.
-- **One job, one run.** Sidecar runs the Claude Code program once per job, in the background.
+- **One job, one run.** Sidecar starts the chosen CLI once per job, in the background.
   Reports land in `.sidecar/done/` or `.sidecar/failed/`. Jobs never commit or push: changes
   stay in your working tree for you to review.
 - **Jobs at once.** Settings has a "Jobs at once" number (1 to 10, default 3). It caps how
@@ -81,10 +106,11 @@ Agents working on the code itself should read [AGENTS.md](AGENTS.md) first.
 - **Activity.** The row at the bottom shows the latest event. Click it for the last 30.
 - **Cost.** Counted from each job's tokens (input, output, cache reads and writes) times the
   dated prices in `sidecar/prices.json`. An unknown model is charged at a high worst-case
-  price. Your Anthropic Console bill is the real number.
+  price. Check your provider's bill for actual charges.
 - **Project rules.** Copy `sidecar.toml.example` to `sidecar.toml` in your project to choose
-  which shell commands jobs may run, lanes, extra rules and the default model. With no file,
-  jobs may read and edit project files and run no shell commands.
+  allowed commands, locked paths, lanes, extra rules and defaults. Restart
+  Sidecar after changing the file. The saved Settings selection overrides
+  `default_provider`.
 
 Sidecar keeps everything in `.sidecar/` inside the project and writes nothing outside it. Add
 `.sidecar/` to your project's `.gitignore`.
@@ -118,13 +144,25 @@ Ten themes, each with a light and a dark mode. Open Settings (the gear button) a
 
 ## Safety
 
-Sidecar guards against mistakes; it is **not a sandbox**. Your key stays in the system keyring
-and is blanked out of job output; jobs may not commit, push, edit `.git/`, `.claude/`,
-`CLAUDE.md`, `.mcp.json`, `sidecar.toml` or `.sidecar/`, and run only the shell commands you
-allow; the page answers only on `127.0.0.1` with a per-run token. A job still runs with your
-user account's access, so keep your work in version control, run only job text you trust, and
-review changes before you keep them. The cap can be passed by a little (about one step of one
-job).
+Keep your work in version control, run trusted briefs in trusted projects
+and review edits before committing. Sidecar serves the page on loopback with
+a per-run token. It passes only the selected API key to each CLI and redacts
+both keys from captured output. Treat `.sidecar/` as private. It contains
+briefs, logs and job-specific Codex homes with session history.
+
+- Claude Code uses tool allow and deny rules. Sidecar disables hooks and
+  project MCP servers for Claude jobs.
+- Codex uses a [permission profile](https://developers.openai.com/codex/permissions/)
+  with workspace edits, no approvals, and restricted command networking.
+  The CLI receives the project's command list and no-commit instructions in
+  the brief. Claude command allowlists are **not enforced** by Codex. On
+  Windows the default restricted-token sandbox makes `.sidecar/` read-only.
+  On other systems the profile denies reads too. Use anchored paths like
+  `/secrets/**` for read-only directories. Unanchored paths and wildcard
+  rules require deny-read support and can prevent Codex startup on Windows.
+- The cap uses reported tokens. Claude also receives a CLI budget limit.
+  Codex can overshoot by whole in-flight turns. A stopped or interrupted
+  turn may have no usage report. Check provider billing before restarting.
 
 ## Limits
 
@@ -141,7 +179,7 @@ pip install .[test]
 python -m pytest tests -q
 ```
 
-The tests use a fake program instead of the Claude Code program and an in-memory keyring, so
+The tests use fake Claude and Codex programs and an in-memory keyring, so
 they need no key and never touch your real keyring.
 
 ## License

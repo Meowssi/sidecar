@@ -1,0 +1,64 @@
+# Running Claude Code and Codex together
+
+## User flow
+
+1. Save an Anthropic key, an OpenAI key, or both. Pick a default runner
+   for this project in Settings. New projects start with Claude unless
+   configured otherwise. Start still requires a dollar cap.
+2. Queue work using the existing Markdown format. For example, save these
+   as two separate jobs with different IDs.
+
+   ```md
+   ---
+   provider: claude
+   title: Add export tests
+   ---
+   Cover the CSV edge cases in tests/test_export.py.
+   ```
+
+   ```md
+   ---
+   provider: codex
+   title: Document exports
+   ---
+   Describe CSV export in docs/export.md.
+   ```
+
+3. With two free slots in the lane and overall, both jobs start on the same
+   scheduler tick. Inspect their individual steps, session IDs, reports and
+   costs. Stopping one leaves the other running.
+
+## Routing and compatibility
+
+- An explicit provider wins. Reject incompatible model or effort choices
+  before launching. A named model implies its provider when omitted, so old
+  `model: sonnet` jobs stay on Claude. Jobs without either field follow the
+  project default at dispatch. A default change never moves running jobs.
+- Each job starts a fresh CLI session. A continuation preserves the provider
+  and uses its exact session ID. Retry starts fresh on that provider. Treat
+  reports predating this change as Claude. Switching providers mid-conversation
+  requires a new job with a hand-over.
+- Processes share the project working tree. Give parallel jobs separate files
+  or use a one-slot lane for overlapping work. No automatic merging, worktrees
+  or synchronization between conversations.
+
+## Credentials, limits and failures
+
+- Store keys in distinct system keyring entries, preserving Claude's existing
+  entry. Pass only the selected credential to each CLI. Never return keys to
+  the page. Use API billing for both runners, without a subscription fallback.
+- Leave jobs for missing or refused keys queued with a visible reason.
+  Other providers can keep running. Never reroute a job to another account.
+- Reuse global concurrency, lane limits, timeout, output checks and the spend
+  counter. Price Codex input, cached input and output separately. Codex reports
+  usage at turn completion. The shared cap can overshoot by in-flight turns,
+  and interrupted turns can lack usage. Show those limits to the operator.
+- Use Codex's local permissions and an isolated configuration. Protect Sidecar
+  state against writes. Windows restricted tokens still permit reads. Claude tool patterns and Codex sandbox
+  rules have different semantics. Document those differences.
+
+## Verification
+
+Use fake CLIs and an in-memory keyring. Cover mixed concurrent runs, limits,
+stop, missing and rejected keys, redaction, billing, replay, retry, continuation,
+default changes, and old Claude job files. Run the existing test suite as well.
