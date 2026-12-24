@@ -5120,7 +5120,7 @@ function render() {
     : "";
 
   // Finished jobs' totals come from the usage file: fetch it again only when a job finished or the count changed.
-  const key = (s.counts.done + s.counts.failed) + ":" + s.spent + ":" + s.count_since;
+  const key = (s.counts.done + s.counts.failed) + ":" + s.spent + ":" + s.count_since + ":" + s.owed;
   if (key !== uKey) {
     uKey = key;
     loadAll();

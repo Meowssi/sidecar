@@ -292,8 +292,9 @@ briefs, logs and job-specific Codex homes with session history.
 - Tested on Windows first. macOS and Linux are untested.
 - The cost count is Sidecar's own measurement. If prices change, update `prices.json`.
 - Not a sandbox (see Safety).
-- On Windows, jobs stop with Sidecar even if it crashes. On macOS and Linux a crash can leave a
-  CLI running and spending. Check for it before you restart.
+- On Windows, jobs stop with Sidecar even if it crashes, unless `sidecar.log` says
+  `no job object`. In that case, and on macOS and Linux, a crash can leave a CLI
+  running and spending. Check for it before you restart.
 
 ## Contributing
 

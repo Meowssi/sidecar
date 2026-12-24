@@ -1190,3 +1190,122 @@ def test_handover_has_the_report_and_only_this_session(tmp_path):
     run_until_idle(w)
     text = w.handover("j")
     assert "new.md" in text and "old.md" not in text and "You said: thanks" in text
+
+
+@pytest.mark.skipif(os.name != "nt", reason="sidecar.cmd is for Windows")
+def test_windows_launcher_never_runs_a_python_from_the_current_folder(tmp_path):
+    for name in ("python.cmd", "python.bat"):
+        (tmp_path / name).write_text("@echo PLANTED\n")
+    env = {**os.environ, "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]}
+    out = subprocess.run(["cmd", "/c", str(ROOT / "sidecar.cmd"), "--help"], cwd=tmp_path, env=env,
+                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    assert "PLANTED" not in out.stdout and "--project" in out.stdout
+
+
+def test_launcher_settings_do_not_reach_jobs(monkeypatch):
+    monkeypatch.setenv("NoDefaultCurrentDirectoryInExePath", "1")
+    assert "NODEFAULTCURRENTDIRECTORYINEXEPATH" in {k.upper() for k in core.child_env(KEY)}  # the user's own
+    monkeypatch.setenv("SIDECAR_LAUNCHER", "1")
+    assert not {"NODEFAULTCURRENTDIRECTORYINEXEPATH", "SIDECAR_LAUNCHER"} & {k.upper() for k in core.child_env(KEY)}
+
+
+@pytest.mark.parametrize("restart", (True, False))
+def test_running_files_stay_until_the_charge_is_saved(tmp_path, monkeypatch, restart):
+    w = make(tmp_path)
+    drop(w, "j", job_text())
+    write = core.atomic_write
+
+    def locked(path, text):
+        if path.name == "state.json":
+            raise PermissionError("in use")
+        write(path, text)
+
+    monkeypatch.setattr(core, "atomic_write", locked)
+    run_until_idle(w)
+    assert w.spent == pytest.approx(sonnet_steps(3)) and not core.read_ledger(w.ledger)
+    assert (w.dirs["running"] / "j.md").exists() and w._sidecar("j").exists()
+    w.retry("j")
+    w.tick()
+    assert not w.running  # the retry waits for the files to go
+    (w.dirs["queue"] / "j.md").unlink()
+    monkeypatch.setattr(core, "atomic_write", write)
+    if restart:
+        w = make(tmp_path, cap=None)
+        w.set_cap(190)
+        assert w.job_info("j")["meta"]["result"] == "pass"
+    w.tick()
+    w.tick()
+    assert not list(w.dirs["running"].iterdir()) and not w.state["pending"]
+    assert len(core.read_ledger(w.ledger)) == 1 and w.usage()["runs"] == 1
+    if not restart:
+        assert make(tmp_path, cap=None).spent == pytest.approx(sonnet_steps(3))
+
+
+def test_spend_counts_when_no_report_can_be_written(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    drop(w, "j", job_text())
+    write = core.atomic_write
+
+    def full(path, text):
+        if path.parent.name in ("done", "failed"):
+            raise OSError("disk full")
+        write(path, text)
+
+    monkeypatch.setattr(core, "atomic_write", full)
+    run_until_idle(w)
+    assert w.spent == pytest.approx(sonnet_steps(3)) and len(core.read_ledger(w.ledger)) == 1
+
+
+def test_outputs_are_read_outside_the_scheduler(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    seen = []
+    monkeypatch.setattr(core, "_fingerprint", lambda p: seen.append(threading.current_thread()) or str(len(seen)))
+    drop(w, "j", job_text(extra="outputs: a.md\n"))
+    run_until_idle(w)
+    assert len(seen) == 2 and threading.current_thread() not in seen
+    assert w.job_info("j")["meta"]["result"] == "pass"
+
+
+def test_rejections_that_share_an_id_are_both_kept(tmp_path):
+    w = make(tmp_path)
+    for name in ("my job", "my.job", "my job"):
+        drop(w, name, job_text(body=f"Brief of {name}"))
+        w.tick()
+    assert "Brief of my job" in w.report_path("my-job").read_text()
+    assert "Brief of my.job" in w.report_path("my-job-2").read_text()
+    assert not w.report_path("my-job-3")
+
+
+def test_owed_records_wait_for_a_locked_usage_file(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    drop(w, "j", job_text())
+    save = w.save_state
+    saves = []
+    monkeypatch.setattr(w, "save_state", lambda: (save(), saves.append((w.root / "state.json").read_bytes())))
+    run_until_idle(w)
+    owed = next(s for s in saves if json.loads(s)["pending"])  # crash: written, but not noted as written
+    (w.root / "state.json").write_bytes(owed)
+    read = Path.read_text
+
+    def locked(self, *a, **kw):
+        if self.name == "usage.jsonl":
+            raise PermissionError("in use")
+        return read(self, *a, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_text", locked)
+        w = make(tmp_path, cap=None)
+        w.tick()
+        assert w.page_state()["owed"] == 2
+    w.tick()
+    assert w.page_state()["owed"] == 0
+    assert len(core.read_ledger(w.ledger)) == 1 and w.usage()["runs"] == 1
+
+
+def test_recovery_keeps_a_finished_runs_result_and_duration(tmp_path):
+    w = make(tmp_path)
+    core.atomic_write(w.dirs["done"] / "j.md", "---\nid: j\nresult: pass\nduration_s: 12.5\n---\n")
+    crashed(w, "j")
+    w = make(tmp_path, cap=None)
+    row = json.loads(w.usage_file.read_text())
+    assert row["result"] == "pass" and row["duration_s"] == 12.5
