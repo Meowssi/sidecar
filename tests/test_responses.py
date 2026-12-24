@@ -391,7 +391,8 @@ def test_unaffordable_direct_jobs_stay_queued_and_do_not_block_others(tmp_path, 
     drop(w, "a", job(big))
     run_until_idle(w)
     log = w.log_path("a").read_text()
-    w.retry("a")
+    brief = w.original_brief("a")
+    drop(w, "a", job(big) + "\nAnother brief")
     w.set_key_cap("openai", .07)
     drop(w, "b", job(big))
     drop(w, "c", job("model: gpt-6-luna"))
@@ -401,7 +402,24 @@ def test_unaffordable_direct_jobs_stay_queued_and_do_not_block_others(tmp_path, 
     assert not w.running and [q["id"] for q in s["queued"]] == ["a", "b"]
     assert all("Raise the cap" in q["budget_wait"] for q in s["queued"])
     assert w.job_info("a")["meta"]["result"] == "pass" and w.log_path("a").read_text() == log
+    assert w.original_brief("a") == brief
     assert not list(w.dirs["running"].iterdir()) and not list(w.dirs["history"].iterdir())
     w.set_key_cap("openai", 5)
     run_until_idle(w)
     assert all(w.job_info(name)["meta"]["result"] == "pass" for name in "abc")
+
+
+@pytest.mark.parametrize("blocked", ["queue", "running"])
+def test_a_job_that_cannot_go_back_to_the_queue_fails_and_keeps_its_old_report_archived(tmp_path, monkeypatch, blocked):
+    w = make(tmp_path, openai_key=OPENAI)
+    monkeypatch.setattr(responses.Request, "send", lambda *args: response())
+    drop(w, "a", job("model: gpt-6.3-astra"))
+    run_until_idle(w)
+    w.retry("a")
+    w.set_key_cap("openai", .07)
+    own = w._own_folder
+    w.tick()
+    monkeypatch.setattr(w, "_own_folder", lambda name: name != blocked and own(name))  # a link now
+    wait_for(lambda: not w.running, w)
+    assert w.job_info("a")["meta"]["result"] == "fail" and not list(w.dirs["done"].iterdir())
+    assert len(list(w.dirs["history"].iterdir())) == 1 and not list(w.dirs["queue"].iterdir())
