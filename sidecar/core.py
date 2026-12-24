@@ -36,7 +36,6 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
 from urllib.parse import quote
 
 from . import codex, responses
@@ -1387,6 +1386,8 @@ class Run:
     key: str = field(default="", repr=False)  # the key this job was started with (redacted even after a key change)
     live: StreamState = field(default_factory=StreamState)
     brief: str = ""  # the original brief (a continuation's body is only the new message)
+    log_start: int = 0  # the log's size before this run
+    no_room: bool = False  # a direct request that did not fit under the cap; never sent
     history: str = ""  # path of the earlier report a continuation or retry replaced
     outputs_before: dict = field(default_factory=dict)  # job `outputs:` path -> its fingerprint at start
     outputs_after: dict = field(default_factory=dict)  # the same, once the program has ended
@@ -1498,8 +1499,7 @@ class Sidecar:
         self._ended: dict[str, tuple] = {}  # job id -> run id and its running/ files, kept until its charge is saved
         self._replays: dict[str, StreamState] = {}  # logs already read for jobs still to be recovered
         self._unwritten: dict[str, tuple] = {}  # job id -> its report's path and text, while that write fails
-        self._no_room: dict[str, tuple[int, float, float]] = {}  # queued job id -> file time, room it did not fit, when read
-        self._read_misfit = False  # this tick already read a request that did not fit
+        self._no_room: dict[str, tuple[int, float]] = {}  # queued direct job id -> its file's time and the room it did not fit
         self._told: set[str] = set()  # recovery problems already logged
         self._unsaved = False  # a charge is counted here but not in state.json yet
         self.state = self._load_state()
@@ -1657,6 +1657,7 @@ class Sidecar:
             raise ValueError("enter a cap between $0.01 and $1,000,000 with at most two decimal places")
         with self._lock:
             self.state["key_caps"][provider] = amount
+            self._no_room.clear()
             self._begin_count()
             self.save_state()
             self._cap_check()
@@ -1690,6 +1691,7 @@ class Sidecar:
                 except OSError:
                     held += 1
             self.activity.clear()
+            self._no_room.clear()
             self._cap_check()
         text = f"Started fresh: counts are at $0 and {moved} finished job{'' if moved == 1 else 's'} moved to .sidecar/history"
         self.log(text + (f". {held} could not be moved because another program holds them; start fresh again later" if held else ""))
@@ -2130,7 +2132,6 @@ class Sidecar:
             self._clear_ended()
         self._write_records()
         self.waiting_room = False
-        self._read_misfit = False
         self.worktree_errors.clear()
         if self.usable_keys() and self.started and not (self._unrecovered or self.paused or self.cap_reached):
             for f in self.queued_files():
@@ -2178,6 +2179,9 @@ class Sidecar:
             self.waiting_room = True
         if self.budget_wait(job) or room < _least_room(job.provider) or self.worktree_block(job):
             return True
+        misfit = self._no_room.get(f.stem)
+        if job.provider == "openai" and misfit and misfit[1] >= room and misfit[0] == f.stat().st_mtime_ns:
+            return True
         if job.provider in self.cfg.worktrees:
             if any(r.job.provider == job.provider for r in self.running.values()):
                 return True  # one writer per explicitly assigned checkout
@@ -2186,39 +2190,41 @@ class Sidecar:
             except ConfigError as exc:
                 self.worktree_errors[job.provider] = str(exc)
                 return True
-        if job.provider == "openai" and self._too_small(f, job, room):
-            return True
         # Claude receives the remaining room as a separate CLI safety stop.
         self._start(f, job, room)
         return True
 
-    def _too_small(self, f: Path, job: Job, room: float) -> bool:
-        """The room left cannot hold this request, so it stays queued. Reading its inputs takes a while:
-        at most one such job is read per tick, and again only after 5 minutes, with more room or when
-        the job file changed."""
+    def _requeue(self, run: Run) -> bool:
+        """Put a direct job back in the queue: its request did not fit under the cap and nothing was
+        sent. It starts again only with more room or when its file changed."""
+        job_id, queued = run.job.id, self.dirs["queue"] / run.path.name
         try:
-            changed = f.stat().st_mtime_ns
-            seen = self._no_room.get(f.stem)
-            if seen and seen[0] == changed and seen[1] >= room and time.monotonic() - seen[2] < 300:
-                return True
-            if self._read_misfit:
-                return True
-            files = responses.read_files(SimpleNamespace(job=job, cwd=self.worktree(job.provider)), self.cfg.locked_paths, self.redact)
-            responses.payload(job, files, JOB_RULES + "\n" + self.cfg.rules, PRICES[job.model], room, self.redact)
-        except responses.NoRoom:
-            self._no_room[f.stem] = (changed, room, time.monotonic())
-            self._read_misfit = True
-            return True
-        except (OSError, ValueError):
-            pass  # the run reports what is wrong
-        return False
+            changed = run.path.stat().st_mtime_ns
+            if run.history:  # a retry: its earlier report belongs in the list again
+                old = Path(run.history)
+                os.replace(old, self.dirs[old.stem.rsplit("-", 1)[1]] / f"{job_id}.md")
+                run.history = ""
+            if queued.exists():
+                run.path.unlink()  # a newer job file with this name is waiting
+            else:
+                move_job(run.path, self.dirs["queue"])
+        except OSError:
+            return False  # reported as failed instead
+        self._no_room[job_id] = (changed, run.room)
+        try:
+            self._sidecar(job_id).unlink(missing_ok=True)
+            os.truncate(self.log_path(job_id), run.log_start)
+        except OSError:
+            pass  # neither holds a cost
+        self.log(f"{job_id}: waiting, its request may cost more than is left under the OpenAI cap")
+        return True
 
     def _misfit_reason(self, job_id: str) -> str:
         if job_id not in self._no_room:
             return ""
         if any(key_slot(r.job.provider) == "codex" for r in self.running.values()):
             return "Waiting for reserved API spend to settle."
-        return "This request may cost more than is left under the OpenAI cap. Raise the cap or start fresh in Settings."
+        return "This request may cost more than is left under the OpenAI cap. Raise the cap or start fresh in Settings. If you made its files smaller, save the cap again."
 
     def _reject(self, f: Path, why: str) -> None:
         text = f.read_text(encoding="utf-8", errors="replace")
@@ -2285,7 +2291,7 @@ class Sidecar:
             os.truncate(log, size)
             side.unlink(missing_ok=True)
             raise
-        run = Run(job=job, path=path, cwd=self.worktree(job.provider), started=time.time(), run_id=run_id, room=room, key=self.key_for(job.provider), brief=brief, history=history)
+        run = Run(job=job, path=path, log_start=size, cwd=self.worktree(job.provider), started=time.time(), run_id=run_id, room=room, key=self.key_for(job.provider), brief=brief, history=history)
         if job.provider == "openai":
             run.request = responses.Request()
             run.reserved = room  # narrowed by payload() before the network call
@@ -2475,6 +2481,7 @@ class Sidecar:
                 report = "Not done: " + report
             result.update(result=report, is_error=False)
         except responses.Failure as exc:
+            run.no_room = isinstance(exc, responses.NoRoom)
             result["result"] = str(exc)
         except TimeoutError:
             run.outcome = "timeout"
@@ -2599,6 +2606,8 @@ class Sidecar:
         for job_id, run in list(self.running.items()):
             if run.thread and not run.thread.is_alive():
                 del self.running[job_id]
+                if run.no_room and not run.killed and self._requeue(run):
+                    continue
                 if run.request and run.request.pending_usage:
                     self.state["unconfirmed"] += run.reserved
                 try:

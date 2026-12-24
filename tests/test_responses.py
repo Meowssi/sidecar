@@ -373,6 +373,7 @@ def test_a_direct_job_waits_while_a_reservation_leaves_too_little(tmp_path, monk
         assert sent.wait(3)
         assert (w._room("openai") > 1) == bool(size)
         drop(w, "b", job(big))
+        wait_for(lambda: "b" in w._no_room, w)
         for _ in range(3):
             w.tick()
         assert reads.count("b") == 1  # not read again on every tick
@@ -383,19 +384,24 @@ def test_a_direct_job_waits_while_a_reservation_leaves_too_little(tmp_path, monk
     assert w.job_info("b")["meta"]["result"] == "pass"
 
 
-def test_unaffordable_direct_jobs_stay_queued_and_are_read_one_per_tick(tmp_path, monkeypatch):
+def test_unaffordable_direct_jobs_stay_queued_and_do_not_block_others(tmp_path, monkeypatch):
     w = make(tmp_path, openai_key=OPENAI, cfg=core.Config(lanes={"main": 4}))
     monkeypatch.setattr(responses.Request, "send", lambda *args: response())
-    reads = []
-    read = responses.read_files
-    monkeypatch.setattr(responses, "read_files", lambda run, *args: reads.append(run.job.id) or read(run, *args))
-    w.set_key_cap("openai", .01)
-    for name in "abc":
-        drop(w, name, job("model: gpt-6.2-sol"))
-    for n in (1, 2, 3, 3):
-        w.tick()
-        assert len(reads) == n
-    assert not w.running and all("Raise the cap" in q["budget_wait"] for q in w.page_state()["queued"])
+    big = "model: gpt-6.3-astra"
+    drop(w, "a", job(big))
+    run_until_idle(w)
+    log = w.log_path("a").read_text()
+    w.retry("a")
+    w.set_key_cap("openai", .07)
+    drop(w, "b", job(big))
+    drop(w, "c", job("model: gpt-6-luna"))
+    wait_for(lambda: w.report_path("c") and not w.running and len(w._no_room) == 2, w)
+    w.tick()
+    s = w.page_state()
+    assert not w.running and [q["id"] for q in s["queued"]] == ["a", "b"]
+    assert all("Raise the cap" in q["budget_wait"] for q in s["queued"])
+    assert w.job_info("a")["meta"]["result"] == "pass" and w.log_path("a").read_text() == log
+    assert not list(w.dirs["running"].iterdir()) and not list(w.dirs["history"].iterdir())
     w.set_key_cap("openai", 5)
     run_until_idle(w)
     assert all(w.job_info(name)["meta"]["result"] == "pass" for name in "abc")

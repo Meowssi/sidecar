@@ -4673,7 +4673,7 @@ dialog .actions {
 const TOKEN = "__SIDECAR_TOKEN__";
 const $ = (id) => document.getElementById(id);
 // S: the last state from the server, shown: the same as text, stopped: Quit was clicked.
-let S = null, shown = "", stopped = false, selected = null, detailKey = "";
+let S = null, since = "", shown = "", stopped = false, selected = null, detailKey = "";
 // The All jobs view: totals for every job counted since the spend count began.
 let allView = false, U = null, uKey = "";
 
@@ -4948,6 +4948,15 @@ for (const id of ["claudeCap", "codexCap"]) {
 function render() {
   if (stopped) return;
   const s = S;
+  // Started fresh, here or in another tab: the finished job on show is no longer in the list.
+  if (since && s.count_since !== since && ![...s.workers, ...s.queued].some((j) => j.id === selected)) {
+    allView = false;
+    selected = null;
+    detailKey = "";
+    $("all").hidden = $("detail").hidden = true;
+    $("detailEmpty").hidden = false;
+  }
+  since = s.count_since;
   const st = $("status");
 
   const idle = s.status === "running" && !s.workers.length && !s.queued.length;
@@ -4958,17 +4967,17 @@ function render() {
   const live = (s.spent || 0) + (s.live || 0);
   $("spent").textContent = money(live);
   const left = s.headroom;
-  const since = s.count_since ? " since " + new Date(s.count_since).toLocaleDateString([], { month: "short", day: "numeric" }) : "";
-  $("capword").textContent = s.cap == null ? "project spend" : "of " + money(s.cap) + since;
+  const sinceText = s.count_since ? " since " + new Date(s.count_since).toLocaleDateString([], { month: "short", day: "numeric" }) : "";
+  $("capword").textContent = s.cap == null ? "project spend" : "of " + money(s.cap) + sinceText;
   $("budgetSummary").textContent = s.cap == null ? "Set spend caps" : balance(left) + " left \u00b7 Caps";
   $("setupBudget").textContent = s.cap == null ? "Set spend caps" : "Manage caps";
   $("projectSpend").textContent = s.cap == null ? "Set at least one cap before starting." :
-    "Total: " + money(live) + " of " + money(s.cap) + since + " \u00b7 " + balance(left) + " left";
+    "Total: " + money(live) + " of " + money(s.cap) + sinceText + " \u00b7 " + balance(left) + " left";
 
   $("unconfirmed").hidden = !s.unconfirmed;
   $("unconfirmed").textContent = money(s.unconfirmed) + " of the reserve covers missing OpenAI usage. Check billing before you start fresh.";
 
-  const pct = s.cap ? Math.max(0, Math.min(100, 100 * live / s.cap)) : 0;
+  const pct = s.cap ? Math.max(0, Math.min(100, 100 * (1 - left / s.cap))) : 0;
   const fill = $("barfill");
   const level = pct >= 100 ? "bad" : pct >= 80 ? "warn" : "";
   fill.setAttribute("width", (Number.isFinite(pct) ? pct : 0) + "%");
@@ -5665,15 +5674,7 @@ for (const button of document.querySelectorAll(".fresh")) {
     const n = S.counts.done + S.counts.failed;
     if (!await confirmBox("Start fresh?", "All counts go to $0. " + n + (n === 1 ? " finished job moves" : " finished jobs move") +
       " out of the list, kept in .sidecar/history. Caps and queued jobs stay.", "Start fresh")) return;
-    const list = S.jobs.map((j) => j.id);
-    if (!await act("fresh")) return;
-    if (allView || list.includes(selected)) {
-      allView = false;
-      selected = null;
-      detailKey = "";
-      $("all").hidden = $("detail").hidden = true;
-      $("detailEmpty").hidden = false;
-    }
+    act("fresh");
   });
 }
 
