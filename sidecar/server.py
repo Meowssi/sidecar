@@ -422,7 +422,15 @@ def make_handler(app: App):
                             return
                         data = {"meta": info["meta"], "sections": info["sections"], "path": str(info["path"])}
                     elif url.path == "/api/handover":
-                        data = {"text": w.handover(q.get("id", ""))}
+                        for _ in range(5):  # the job may start again or end while its files are read
+                            with app.lock:
+                                mark = w.run_mark(q.get("id", ""))
+                            data = {"text": w.handover(q.get("id", ""))}
+                            with app.lock:
+                                if mark == w.run_mark(q.get("id", "")):
+                                    break
+                        else:
+                            raise ValueError("This job is changing. Try again.")
                     elif url.path == "/api/usage":
                         data = w.usage()
                     else:

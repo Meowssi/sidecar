@@ -429,3 +429,22 @@ def test_nothing_starts_once_quit_was_clicked(live):
         with pytest.raises(ValueError, match="closing"):
             app.act("start", {})
         assert not app.w.running
+
+
+def test_handover_is_read_again_when_the_job_changes_meanwhile(live, monkeypatch):
+    app, _, _ = live
+    path = app.w.dirs["done"] / "j.md"
+    core.atomic_write(path, "---\ntitle: Old\nresult: pass\n---\n")
+    handover, calls = app.w.handover, []
+
+    def slow(job_id):
+        text = handover(job_id)
+        calls.append(text)
+        if len(calls) == 1:
+            core.atomic_write(path, "---\ntitle: New run\nresult: pass\n---\n")
+        return text
+
+    monkeypatch.setattr(app.w, "handover", slow)
+    code, _, body = req(app, "GET", "/api/handover?id=j")
+    assert code == 200 and len(calls) == 2 and "New run" in json.loads(body)["text"]
+    assert req(app, "GET", "/api/handover?id=none")[0] == 400

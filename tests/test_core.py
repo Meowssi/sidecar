@@ -1309,3 +1309,82 @@ def test_recovery_keeps_a_finished_runs_result_and_duration(tmp_path):
     w = make(tmp_path, cap=None)
     row = json.loads(w.usage_file.read_text())
     assert row["result"] == "pass" and row["duration_s"] == 12.5
+
+
+def test_recovery_waits_for_a_locked_log(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    drop(w, "j", job_text())
+    run_until_idle(w)
+    before = json.loads((w.root / "state.json").read_text())
+    w.ledger.unlink()
+    w.usage_file.unlink()
+    (w.root / "state.json").write_text(json.dumps({**before, "spent": 0, "key_spent": {}, "charged": []}))
+    crashed(w, "j")
+    opened = Path.open
+
+    def locked(self, *a, **kw):
+        if self == w.log_path("j") and "a" not in str(a):
+            raise PermissionError("in use")
+        return opened(self, *a, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "open", locked)
+        w = make(tmp_path, cap=None)
+        w.started = True
+        drop(w, "k", job_text())
+        w.tick()
+        assert not w.spent and not w.running and (w.dirs["running"] / "j.md").exists()
+    (w.dirs["queue"] / "k.md").unlink()
+    w.tick()
+    assert w.spent == pytest.approx(sonnet_steps(3)) and not list(w.dirs["running"].iterdir())
+    assert w.job_info("j")["meta"]["result"] == "pass"
+
+
+def test_a_run_id_is_kept_while_its_running_file_is_held(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    live = core.StreamState()
+    unlink = Path.unlink
+
+    def held(self, *a, **kw):
+        if self.name == "j.md":
+            raise PermissionError("in use")
+        unlink(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "unlink", held)
+    crashed(w, "j")
+    w._sidecar("j").write_text(json.dumps({"run_id": "held"}))
+    w._charge("held", "j", "J", "claude", "sonnet", "pass", 1.0, live, 0.5, True, "")
+    for i in range(core.CHARGED_KEPT + 5):
+        w._charge(f"r{i}", f"x{i}", "X", "claude", "sonnet", "pass", 1.0, live, 0.0, True, "")
+    assert "held" in w.state["charged"] and len(w.state["charged"]) == core.CHARGED_KEPT + 1
+    w = make(tmp_path, cap=None)
+    assert w.spent == pytest.approx(0.5) and "held" in w.state["charged"]
+
+
+def test_linked_outputs_are_never_opened(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    seen = {}
+    monkeypatch.setattr(core, "_fingerprint", lambda p, contents=True: seen.update({p.name: contents}) or "x")
+    real = Path.resolve
+    outside = {"out.md": tmp_path.parent / "secret", "state.md": w.root / "state.json"}  # stands in for links
+    monkeypatch.setattr(Path, "resolve", lambda self, *a, **kw: outside.get(self.name) or real(self, *a, **kw))
+    job = core.parse_job(job_text(extra="outputs: a.md, out.md, state.md\n"), "j", w.cfg)
+    w._output_prints(core.Run(job=job, path=tmp_path / "j.md", cwd=tmp_path, started=0.0, run_id="r", room=1.0))
+    assert seen == {"a.md": True, "out.md": False, "state.md": False}
+    monkeypatch.undo()
+    p = tmp_path / "a.md"
+    p.write_text("x")
+    monkeypatch.setattr(Path, "open", lambda *a, **k: pytest.fail("opened"))
+    assert core._fingerprint(p, contents=False).startswith("file ")
+
+
+def test_a_cut_off_record_does_not_swallow_the_next_one(tmp_path):
+    w = make(tmp_path)
+    w.usage_file.write_text('{"time": "2026')
+    core.append_ledger(w.ledger, "old", "sonnet", 0.1, 1.0, "pass")
+    with w.ledger.open("a", newline="") as f:
+        f.write("2026-01-01T00:00:00,cut")
+    drop(w, "j", job_text())
+    run_until_idle(w)
+    assert w.usage()["runs"] == 1
+    assert core.read_ledger(w.ledger)[-1]["id"] == "j"
