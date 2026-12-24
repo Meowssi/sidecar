@@ -582,9 +582,13 @@ def _end_line(path: Path) -> None:
 
 def append_ledger(path: Path, job_id: str, model: str, cost: float, duration: float, result: str, when: str = "") -> None:
     path = Path(path)
+    header = ",".join(LEDGER_HEADER) + "\r\n"
     new = not path.exists()
-    _end_line(path)
-    with path.open("a", encoding="utf-8", newline="") as f:
+    if not new and path.stat().st_size < len(header):  # empty, or its first line was cut short
+        new = header.encode().startswith(path.read_bytes())
+    if not new:
+        _end_line(path)
+    with path.open("w" if new else "a", encoding="utf-8", newline="") as f:
         w = csv.writer(f)
         if new:
             w.writerow(LEDGER_HEADER)
@@ -1835,6 +1839,7 @@ class Sidecar:
                 return False
             self._unchecked = False
         ok, wrote = True, False
+        before = self._record_sizes()
         for p in pending:
             try:
                 if p.get("row"):
@@ -1847,6 +1852,8 @@ class Sidecar:
                     p["usage"], wrote = None, True
             except OSError:
                 ok = False
+        if not ok and self._record_sizes() != before:
+            self._unchecked = True  # a write that failed may still have landed: look before adding it again
         self.state["pending"] = [p for p in pending if p.get("row") or p.get("usage")]
         if wrote:
             try:
@@ -1854,6 +1861,9 @@ class Sidecar:
             except OSError:
                 pass  # a restart finds them already written
         return ok
+
+    def _record_sizes(self) -> list[int]:
+        return [p.stat().st_size if p.exists() else 0 for p in (self.ledger, self.usage_file)]
 
     def _skip_written_records(self) -> None:
         """After a crash between writing a record and saving that it was written. Raises OSError
@@ -1974,6 +1984,8 @@ class Sidecar:
             return "Waiting for you to click Start."
         if all(self.provider_block(p) for p in PROVIDERS):
             return "Replace the refused API key in Settings."
+        if self._unrecovered:
+            return self.recovery_block()
         if self.paused:
             return "Paused."
         if self.cap_reached:
@@ -1981,6 +1993,12 @@ class Sidecar:
         if self.waiting_room:
             return f"Waiting: less than ${MIN_JOB_BUDGET:.0f} is left under the cap while jobs run. The next job starts if one ends cheaper, or when you raise the cap."
         return ""
+
+    def recovery_block(self) -> str:
+        if not self._unrecovered:
+            return ""
+        return (f"No job starts until Sidecar can read what an earlier job spent ({', '.join(sorted(self._unrecovered))}). "
+                "Another program holds its files.")
 
     # ---- queue
     def queue_error(self) -> str:
@@ -2898,7 +2916,7 @@ class Sidecar:
             return "ready"
         if self.cap_reached:
             return "cap reached"
-        if self.waiting_room:
+        if self.waiting_room or self._unrecovered:
             return "waiting for room"
         if self.paused:
             return "paused"
@@ -2989,7 +3007,7 @@ class Sidecar:
             "counts": {"queued": len(queued), "running": len(workers), "done": done, "failed": len(reports) - done},
             "activity": [dict(a) for a in list(self.activity)[-150:]][::-1],
             "message": self.redact(self.message),
-            "alert": " ".join(self.provider_block(p) for p in sorted(self.refused)),
+            "alert": " ".join(filter(None, [*(self.provider_block(p) for p in sorted(self.refused)), self.recovery_block()])),
             "root": str(self.root),
         }
 

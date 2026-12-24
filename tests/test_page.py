@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import subprocess
 import sys
 import textwrap
@@ -438,13 +439,16 @@ def test_handover_is_read_again_when_the_job_changes_meanwhile(live, monkeypatch
     handover, calls = app.w.handover, []
 
     def slow(job_id):
+        calls.append(job_id)
         text = handover(job_id)
-        calls.append(text)
-        if len(calls) == 1:
-            core.atomic_write(path, "---\ntitle: New run\nresult: pass\n---\n")
+        if len(calls) < 3:
+            core.atomic_write(path, "---\ntitle: New run" + "!" * len(calls) + "\nresult: pass\n---\n")
+            os.utime(path, (len(calls), len(calls)))
+        if len(calls) == 2:
+            raise FileNotFoundError("moved to history")
         return text
 
     monkeypatch.setattr(app.w, "handover", slow)
     code, _, body = req(app, "GET", "/api/handover?id=j")
-    assert code == 200 and len(calls) == 2 and "New run" in json.loads(body)["text"]
+    assert code == 200 and len(calls) == 3 and "New run!!" in json.loads(body)["text"]
     assert req(app, "GET", "/api/handover?id=none")[0] == 400

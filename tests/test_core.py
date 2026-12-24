@@ -1334,6 +1334,8 @@ def test_recovery_waits_for_a_locked_log(tmp_path, monkeypatch):
         drop(w, "k", job_text())
         w.tick()
         assert not w.spent and not w.running and (w.dirs["running"] / "j.md").exists()
+        s = w.page_state()
+        assert s["status"] == "waiting for room" and "(j)" in s["blocked"] and "(j)" in s["alert"]
     (w.dirs["queue"] / "k.md").unlink()
     w.tick()
     assert w.spent == pytest.approx(sonnet_steps(3)) and not list(w.dirs["running"].iterdir())
@@ -1452,3 +1454,28 @@ def test_a_start_that_fails_leaves_no_mark_and_a_cut_line_keeps_runs_apart(tmp_p
     run_until_idle(w)
     assert len(core.replay_log(log).msgs) == 3
     assert w.spent == pytest.approx(2 * sonnet_steps(3))
+
+
+@pytest.mark.parametrize("start", ("", "time,id,mo", "time,id,model,cost_usd,duration_s,result"))
+def test_a_ledger_cut_off_in_its_header_is_started_again(tmp_path, start):
+    p = tmp_path / "ledger.csv"
+    p.write_text(start)
+    core.append_ledger(p, "j", "sonnet", 0.5, 1.0, "pass")
+    assert core.ledger_by_provider(p)["claude"] == 0.5
+
+
+def test_a_row_that_landed_before_the_write_failed_is_not_added_again(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    write, failed = core.append_ledger, []
+
+    def lands_then_fails(*args):
+        write(*args)
+        if not failed:
+            failed.append(1)
+            raise OSError("flush failed")
+
+    monkeypatch.setattr(core, "append_ledger", lands_then_fails)
+    drop(w, "j", job_text())
+    run_until_idle(w)
+    w.tick()
+    assert failed and len(core.read_ledger(w.ledger)) == 1 and w.usage()["runs"] == 1 and not w.state["pending"]

@@ -425,9 +425,15 @@ def make_handler(app: App):
                         for _ in range(5):  # the job may start again or end while its files are read
                             with app.lock:
                                 mark = w.run_mark(q.get("id", ""))
-                            data = {"text": w.handover(q.get("id", ""))}
+                            failed = None
+                            try:
+                                data = {"text": w.handover(q.get("id", ""))}
+                            except (OSError, ValueError) as e:
+                                failed = e
                             with app.lock:
                                 if mark == w.run_mark(q.get("id", "")):
+                                    if failed:
+                                        raise failed
                                     break
                         else:
                             raise ValueError("This job is changing. Try again.")
