@@ -1386,8 +1386,7 @@ class Run:
     key: str = field(default="", repr=False)  # the key this job was started with (redacted even after a key change)
     live: StreamState = field(default_factory=StreamState)
     brief: str = ""  # the original brief (a continuation's body is only the new message)
-    log_start: int = 0  # the log's size before this run
-    old_brief: str = ""  # the brief of the earlier report with this id
+    old_brief: str | None = None  # the saved brief of the earlier report with this id
     no_room: bool = False  # a direct request that did not fit under the cap; never sent
     history: str = ""  # path of the earlier report a continuation or retry replaced
     outputs_before: dict = field(default_factory=dict)  # job `outputs:` path -> its fingerprint at start
@@ -1664,9 +1663,11 @@ class Sidecar:
             self._cap_check()
         self.log(f"{KEY_NAMES[provider]} spend cap " + ("removed" if amount is None else f"set to ${amount:.2f}"))
 
-    def start_fresh(self) -> str:
+    def start_fresh(self, unconfirmed: float = 0.0) -> str:
         """Count spend from $0 again and move finished jobs out of the list. Caps, queued jobs, the
-        ledger and every report are kept."""
+        ledger and every report are kept. `unconfirmed`: the missing usage the user agreed to release."""
+        if self.state["unconfirmed"] > unconfirmed + 1e-6 and not self.running:
+            raise ValueError(f"${self.state['unconfirmed']:.2f} is held for missing OpenAI usage. Check billing, then start fresh again.")
         if self.running:
             raise ValueError("Wait for running jobs to finish, or stop them, then start fresh.")
         self._clear_ended()
@@ -2200,24 +2201,22 @@ class Sidecar:
         sent. It starts again only with more room or when its file changed."""
         job_id, queued = run.job.id, self.dirs["queue"] / run.path.name
         try:
-            if not all(self._own_folder(name) for name in ("running", "queue")):
+            if queued.exists() or not all(self._own_folder(name) for name in ("running", "queue")):
                 return False
             changed = run.path.stat().st_mtime_ns
-            if queued.exists():
-                run.path.unlink()  # a newer job file with this name is waiting
-            else:
-                move_job(run.path, self.dirs["queue"])
+            move_job(run.path, self.dirs["queue"])
         except OSError:
             return False  # reported as failed instead
         self._no_room[job_id] = (changed, run.room)
         try:  # none of these holds a cost
             self._sidecar(job_id).unlink(missing_ok=True)
-            os.truncate(self.log_path(job_id), run.log_start)
-            if run.old_brief:
-                atomic_write(self._brief_path(job_id), run.old_brief)
-            if run.history:  # a retry: its earlier report belongs in the list again
+            if run.history:  # its earlier report belongs in the list again, with its own brief
                 folder = Path(run.history).stem.rsplit("-", 1)[1]
-                if self._own_folder(folder):
+                if all(self._own_folder(name) for name in ("briefs", "history", folder)):
+                    if run.old_brief is None:
+                        self._brief_path(job_id).unlink(missing_ok=True)
+                    else:
+                        atomic_write(self._brief_path(job_id), run.old_brief)
                     os.replace(run.history, self.dirs[folder] / f"{job_id}.md")
         except OSError as e:
             self.log(f"{job_id}: its earlier report stays in .sidecar/history ({type(e).__name__})")
@@ -2285,7 +2284,7 @@ class Sidecar:
         _end_line(log)  # a crash may have cut the last run's line short
         size = log.stat().st_size if log.exists() else 0
         self.write_log(job.id, {"type": "sidecar", "run_start": True, "text": self.redact(text)})
-        old_brief = ""
+        old_brief = None
         try:
             if again and job.provider == "openai" and self._brief_path(job.id).exists():
                 old_brief = self._brief_path(job.id).read_text(encoding="utf-8")
@@ -2299,7 +2298,7 @@ class Sidecar:
             os.truncate(log, size)
             side.unlink(missing_ok=True)
             raise
-        run = Run(job=job, path=path, log_start=size, old_brief=old_brief, cwd=self.worktree(job.provider), started=time.time(), run_id=run_id, room=room, key=self.key_for(job.provider), brief=brief, history=history)
+        run = Run(job=job, path=path, old_brief=old_brief, cwd=self.worktree(job.provider), started=time.time(), run_id=run_id, room=room, key=self.key_for(job.provider), brief=brief, history=history)
         if job.provider == "openai":
             run.request = responses.Request()
             run.reserved = room  # narrowed by payload() before the network call

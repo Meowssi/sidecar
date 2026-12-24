@@ -1606,10 +1606,10 @@ def test_start_fresh_resets_counts_and_keeps_everything_else(tmp_path, monkeypat
     save = w.save_state
     monkeypatch.setattr(w, "save_state", lambda: (_ for _ in ()).throw(PermissionError()))
     with pytest.raises(ValueError, match="Nothing was reset"):
-        w.start_fresh()
+        w.start_fresh(2.0)
     assert w.spent > 0 and len(w.jobs()) == 3 and w.state["unconfirmed"] == 2
     monkeypatch.setattr(w, "save_state", save)
-    assert "3 finished jobs" in w.start_fresh()
+    assert "3 finished jobs" in w.start_fresh(2.0)
     for w in (w, make(tmp_path, cap=None)):
         s = w.page_state()
         assert s["spent"] == s["unconfirmed"] == 0 and not s["jobs"] and s["cap"] == 380

@@ -214,7 +214,9 @@ def test_missing_usage_blocks_writes(tmp_path, monkeypatch):
     w = make(tmp_path, cap=None, openai_key=OPENAI)
     assert w.budget_wait(core.parse_job(job())) and w.page_state()["unconfirmed"] > 0
     assert not w.budget_wait(core.parse_job(job_text()))
-    w.start_fresh()
+    with pytest.raises(ValueError, match="missing OpenAI usage"):
+        w.start_fresh()
+    w.start_fresh(w.state["unconfirmed"])
     assert not w.reserved() and w.key_room("openai") == .05
 
 
@@ -401,7 +403,7 @@ def test_unaffordable_direct_jobs_stay_queued_and_do_not_block_others(tmp_path, 
     s = w.page_state()
     assert not w.running and [q["id"] for q in s["queued"]] == ["a", "b"]
     assert all("Raise the cap" in q["budget_wait"] for q in s["queued"])
-    assert w.job_info("a")["meta"]["result"] == "pass" and w.log_path("a").read_text() == log
+    assert w.job_info("a")["meta"]["result"] == "pass" and w.log_path("a").read_text().startswith(log)
     assert w.original_brief("a") == brief
     assert not list(w.dirs["running"].iterdir()) and not list(w.dirs["history"].iterdir())
     w.set_key_cap("openai", 5)
@@ -409,7 +411,7 @@ def test_unaffordable_direct_jobs_stay_queued_and_do_not_block_others(tmp_path, 
     assert all(w.job_info(name)["meta"]["result"] == "pass" for name in "abc")
 
 
-@pytest.mark.parametrize("blocked", ["queue", "running"])
+@pytest.mark.parametrize("blocked", ["queue", "running", "taken"])
 def test_a_job_that_cannot_go_back_to_the_queue_fails_and_keeps_its_old_report_archived(tmp_path, monkeypatch, blocked):
     w = make(tmp_path, openai_key=OPENAI)
     monkeypatch.setattr(responses.Request, "send", lambda *args: response())
@@ -420,6 +422,22 @@ def test_a_job_that_cannot_go_back_to_the_queue_fails_and_keeps_its_old_report_a
     own = w._own_folder
     w.tick()
     monkeypatch.setattr(w, "_own_folder", lambda name: name != blocked and own(name))  # a link now
+    w.paused = True
+    if blocked == "taken":
+        drop(w, "a", job("model: gpt-6-luna"))  # a newer job with this id is waiting
     wait_for(lambda: not w.running, w)
     assert w.job_info("a")["meta"]["result"] == "fail" and not list(w.dirs["done"].iterdir())
-    assert len(list(w.dirs["history"].iterdir())) == 1 and not list(w.dirs["queue"].iterdir())
+    assert len(list(w.dirs["history"].iterdir())) == 1 and len(list(w.dirs["queue"].iterdir())) == (blocked == "taken")
+
+
+def test_a_report_without_a_saved_brief_gets_its_own_brief_back(tmp_path, monkeypatch):
+    w = make(tmp_path, openai_key=OPENAI)
+    monkeypatch.setattr(responses.Request, "send", lambda *args: response())
+    drop(w, "a", job("model: gpt-6.3-astra"))
+    run_until_idle(w)
+    w._brief_path("a").unlink()
+    brief = w.original_brief("a")
+    w.set_key_cap("openai", .07)
+    drop(w, "a", job("model: gpt-6.3-astra") + "\nOther work")
+    wait_for(lambda: "a" in w._no_room, w)
+    assert brief and w.original_brief("a") == brief
