@@ -193,6 +193,9 @@ def usage(data, model):
     cached = details.get("cached_tokens", 0) if isinstance(details, dict) else None
     wrote = details.get("cache_write_tokens", 0) if isinstance(details, dict) else None
     inp, out = u.get("input_tokens"), u.get("output_tokens")
+    if isinstance(details, dict) and "cache_write_tokens" not in details and not model.startswith("gpt-5."):
+        # Newer models bill cache writes above plain input. Not reported: assume all of it was written.
+        wrote = max(0, inp - cached) if type(inp) is int and type(cached) is int else 0
     if not all(type(n) is int and 0 <= n < 10_000_000 for n in (inp, cached, wrote, out)) or not inp or cached + wrote > inp:
         raise Failure("OpenAI returned no valid usage. Check billing before retrying.")
     return {model: {"inputTokens": inp - cached - wrote, "cacheReadInputTokens": cached,

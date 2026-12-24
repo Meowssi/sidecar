@@ -338,6 +338,9 @@ def test_cache_writes_are_counted_and_reserved():
     st = core.StreamState()
     st.feed({"type": "result", "modelUsage": responses.usage({"usage": u}, "gpt-6.2-sol")}, 0.0)
     assert st.job_cost()[0] == pytest.approx((100 * 2 + 400 * .1 + 500 * 2.5) / 1e6)
+    del u["input_tokens_details"]["cache_write_tokens"]  # not reported: the dearer rate on newer models only
+    for model, wrote in (("gpt-6.2-sol", 600), ("gpt-5.4", 0)):
+        assert responses.usage({"usage": u}, model)[model]["cacheCreationEphemeral5mInputTokens"] == wrote
     for bad in (700, False, [], "", None):
         u["input_tokens_details"]["cache_write_tokens"] = bad
         with pytest.raises(responses.Failure):
@@ -378,3 +381,21 @@ def test_a_direct_job_waits_while_a_reservation_leaves_too_little(tmp_path, monk
         release.set()
     run_until_idle(w)
     assert w.job_info("b")["meta"]["result"] == "pass"
+
+
+def test_unaffordable_direct_jobs_stay_queued_and_are_read_one_per_tick(tmp_path, monkeypatch):
+    w = make(tmp_path, openai_key=OPENAI, cfg=core.Config(lanes={"main": 4}))
+    monkeypatch.setattr(responses.Request, "send", lambda *args: response())
+    reads = []
+    read = responses.read_files
+    monkeypatch.setattr(responses, "read_files", lambda run, *args: reads.append(run.job.id) or read(run, *args))
+    w.set_key_cap("openai", .01)
+    for name in "abc":
+        drop(w, name, job("model: gpt-6.2-sol"))
+    for n in (1, 2, 3, 3):
+        w.tick()
+        assert len(reads) == n
+    assert not w.running and all("Raise the cap" in q["budget_wait"] for q in w.page_state()["queued"])
+    w.set_key_cap("openai", 5)
+    run_until_idle(w)
+    assert all(w.job_info(name)["meta"]["result"] == "pass" for name in "abc")

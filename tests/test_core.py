@@ -1674,6 +1674,9 @@ def test_openai_cache_writes_are_priced():
     for bad in ([], "", False, -1, 700_000):
         ev = core.codex.event({"type": "turn.completed", "usage": {**usage, "cache_write_input_tokens": bad}}, "gpt-6.2-sol", "Done", {})
         assert ev["is_error"] and "modelUsage" not in ev
+    high = {"input": 600_000, "cache": 400_000, "output": 0, "write": 500_000}  # the write total then falls
+    ev, got = cost("gpt-6.2-sol", {**twice, "cache_write_input_tokens": 100_000}, high)
+    assert got[0] == pytest.approx(0.4 * 0.1 + 0.6 * 2.5) and ev["codex_totals"]["write"] is None
     first = cost("gpt-6.2-sol", usage)[0]["codex_totals"]  # then reported: valid, and never under the bill
     assert cost("gpt-6.2-sol", {**twice, "cache_write_input_tokens": 100_000}, first)[1][0] == pytest.approx(0.4 * 0.1 + 0.6 * 2.5)
     assert cost("gpt-5.4-mini", usage)[1][0] == pytest.approx(0.4 * 0.075 + 0.6 * 0.75)

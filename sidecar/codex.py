@@ -87,8 +87,11 @@ def event(ev: dict, model: str, last_text: str, previous: dict) -> dict | None:
         # Newer models bill cache writes above plain input. If this turn's count cannot be told,
         # assume that all its uncached input was written, so the cost is never under the bill.
         write = delta["input"]
-        if wrote is not None and (not previous or previous.get("write") is not None):
-            write = min(max(0, wrote - previous.get("write", 0)), write)
+        before = previous.get("write") if previous else 0
+        if wrote is not None and before is not None and wrote < before:
+            wrote = None  # a total cannot fall, so neither count is usable
+        if wrote is not None and before is not None:
+            write = min(wrote - before, write)
         elif model.startswith("gpt-5."):
             write = 0
         totals["write"] = wrote
