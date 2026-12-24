@@ -596,7 +596,8 @@ def read_ledger(path: Path) -> list[dict]:
     if not path.exists():
         return []
     with path.open(encoding="utf-8", newline="") as f:
-        return list(csv.DictReader(f))
+        # A row cut short by a crash or a full disk is written again whole: counting both would double it.
+        return [r for r in csv.DictReader(f) if r.get("result", "?")]
 
 
 def ledger_by_provider(path: Path, since: str | None = None) -> dict[str, float]:
@@ -1472,6 +1473,7 @@ class Sidecar:
         self._reports: dict[str, tuple] = {}  # report path -> (mtime and size, its row for the page)
         self._lock = threading.RLock()
         self._ended: dict[str, tuple] = {}  # job id -> run id and its running/ files, kept until its charge is saved
+        self._replays: dict[str, StreamState] = {}  # logs already read for jobs still to be recovered
         self._told: set[str] = set()  # recovery problems already logged
         self._unsaved = False  # a charge is counted here but not in state.json yet
         self.state = self._load_state()
@@ -1693,6 +1695,7 @@ class Sidecar:
                 if f.exists():  # else someone removed it by hand
                     self._recover_run(f)
                 self._unrecovered.discard(job_id)
+                self._replays.pop(job_id, None)
             except OSError as e:
                 # Charging what could be read would lose the rest for good.
                 text = f"{job_id}: could not read what this job spent ({type(e).__name__}). No job starts until its files are free"
@@ -1710,13 +1713,17 @@ class Sidecar:
         except (FileNotFoundError, ValueError):
             info = {}
         run_id = info.get("run_id") if isinstance(info.get("run_id"), str) else ""
-        if run_id and run_id in self.state["charged"]:  # it had finished; only the cleanup was left
+        # An older version noted no id. This one stays the same for as long as the file does.
+        run_id = run_id or f"{f.stem}-{f.stat().st_mtime_ns}"
+        if run_id in self.state["charged"]:  # it had finished; only the cleanup was left
             self._ended[f.stem] = (run_id, f, side)
             self._clear_ended()
             return
         sid = info.get("session_id") if isinstance(info.get("session_id"), str) and SESSION_RE.match(info.get("session_id") or "") else ""
         # Charge what its log's tokens show (measured, never estimated).
-        st = replay_log(self.log_path(f.stem), strict=True)
+        st = self._replays.get(f.stem)
+        if st is None:  # read once, however often a held file makes this try again
+            st = self._replays[f.stem] = replay_log(self.log_path(f.stem), strict=True)
         sid = sid or st.session_id
         cost, priced = st.job_cost()
         how = "counted from tokens; the log may be incomplete" + ("" if priced else "; a model had no listed price, so the worst-case price was used")
@@ -1851,7 +1858,7 @@ class Sidecar:
     def _skip_written_records(self) -> None:
         """After a crash between writing a record and saving that it was written. Raises OSError
         while a file cannot be read: appending without this check could list a run twice."""
-        rows = {(r.get("time"), r.get("id")) for r in read_ledger(self.ledger) if r.get("result")}  # whole rows only
+        rows = {(r.get("time"), r.get("id")) for r in read_ledger(self.ledger)}
         used = set()
         if self.usage_file.exists():
             for line in self.usage_file.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -2139,15 +2146,19 @@ class Sidecar:
         again = self.report_path(job.id)
         text = (f"{CONTINUED} {job.provider} session. Your message:\n{job.body.strip()}" if job.resume
                 else "Started over from the brief." if again else "Job started.")
+        log = self.log_path(job.id)
+        _end_line(log)  # a crash may have cut the last run's line short
+        size = log.stat().st_size if log.exists() else 0
         self.write_log(job.id, {"type": "sidecar", "run_start": True, "text": self.redact(text)})
-        history = self._archive_reports(job.id)  # a continuation or retry of a finished job
-        if not job.resume:
-            atomic_write(self._brief_path(job.id), self.redact(job.body))
-        run_id = uuid.uuid4().hex
-        self._save_run(run_id, job, job.resume, brief)
         try:
+            history = self._archive_reports(job.id)  # a continuation or retry of a finished job
+            if not job.resume:
+                atomic_write(self._brief_path(job.id), self.redact(job.body))
+            run_id = uuid.uuid4().hex
+            self._save_run(run_id, job, job.resume, brief)
             path = move_job(f, self.dirs["running"])
-        except OSError:
+        except OSError:  # nothing started: the next tick tries again, so leave no start in the log
+            os.truncate(log, size)
             side.unlink(missing_ok=True)
             raise
         run = Run(job=job, path=path, cwd=self.worktree(job.provider), started=time.time(), run_id=run_id, room=room, key=self.key_for(job.provider), brief=brief, history=history)
@@ -2368,6 +2379,7 @@ class Sidecar:
             try:
                 real = p.resolve()
                 ours = real.is_relative_to(base) and not real.is_relative_to(self.root.resolve())
+                ours = ours and STATE_DIR_NAME not in (part.lower() for part in real.parts)  # another checkout's
             except (OSError, RuntimeError):  # a loop of links
                 ours = False
             prints[name] = _fingerprint(p) if ours else _fingerprint(p, contents=False)

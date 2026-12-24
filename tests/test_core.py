@@ -1366,11 +1366,11 @@ def test_linked_outputs_are_never_opened(tmp_path, monkeypatch):
     seen = {}
     monkeypatch.setattr(core, "_fingerprint", lambda p, contents=True: seen.update({p.name: contents}) or "x")
     real = Path.resolve
-    outside = {"out.md": tmp_path.parent / "secret", "state.md": w.root / "state.json"}  # stands in for links
+    outside = {"out.md": tmp_path.parent / "secret", "state.md": w.root / "state.json", "other.md": tmp_path / "sub" / ".sidecar" / "x"}  # stands in for links
     monkeypatch.setattr(Path, "resolve", lambda self, *a, **kw: outside.get(self.name) or real(self, *a, **kw))
-    job = core.parse_job(job_text(extra="outputs: a.md, out.md, state.md\n"), "j", w.cfg)
+    job = core.parse_job(job_text(extra="outputs: a.md, out.md, state.md, other.md\n"), "j", w.cfg)
     w._output_prints(core.Run(job=job, path=tmp_path / "j.md", cwd=tmp_path, started=0.0, run_id="r", room=1.0))
-    assert seen == {"a.md": True, "out.md": False, "state.md": False}
+    assert seen == {"a.md": True, "out.md": False, "state.md": False, "other.md": False}
     monkeypatch.undo()
     p = tmp_path / "a.md"
     p.write_text("x")
@@ -1383,8 +1383,72 @@ def test_a_cut_off_record_does_not_swallow_the_next_one(tmp_path):
     w.usage_file.write_text('{"time": "2026')
     core.append_ledger(w.ledger, "old", "sonnet", 0.1, 1.0, "pass")
     with w.ledger.open("a", newline="") as f:
-        f.write("2026-01-01T00:00:00,cut")
+        f.write("2099-01-01T00:00:00,cut,sonnet,99.0,1")
     drop(w, "j", job_text())
     run_until_idle(w)
     assert w.usage()["runs"] == 1
-    assert core.read_ledger(w.ledger)[-1]["id"] == "j"
+    assert [r["id"] for r in core.read_ledger(w.ledger)] == ["old", "j"]
+    assert core.ledger_by_provider(w.ledger)["claude"] < 99
+
+
+def test_older_runs_without_an_id_are_charged_once(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    drop(w, "j", job_text())
+    run_until_idle(w)
+    spent = w.spent
+    crashed(w, "j")
+    unlink = Path.unlink
+
+    def held(self, *a, **kw):
+        if self.name == "j.md":
+            raise PermissionError("in use")
+        unlink(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "unlink", held)
+    for _ in range(2):
+        assert make(tmp_path, cap=None).spent == pytest.approx(spent * 2)  # the old run, once
+
+
+def test_recovery_reads_a_log_once_while_another_file_is_held(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    crashed(w, "j")
+    write, replay, reads = core.atomic_write, core.replay_log, []
+
+    def held(path, text):
+        if path.parent.name == "failed":
+            raise PermissionError("in use")
+        write(path, text)
+
+    monkeypatch.setattr(core, "replay_log", lambda *a, **k: reads.append(1) or replay(*a, **k))
+    monkeypatch.setattr(core, "atomic_write", held)
+    w = make(tmp_path, cap=None)
+    for _ in range(3):
+        w.tick()
+    assert len(reads) == 1 and (w.dirs["running"] / "j.md").exists()
+    monkeypatch.setattr(core, "atomic_write", write)
+    w.tick()
+    assert w.job_info("j")["meta"]["result"] == "interrupted" and not w._replays
+
+
+def test_a_start_that_fails_leaves_no_mark_and_a_cut_line_keeps_runs_apart(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    drop(w, "j", job_text())
+    run_until_idle(w)
+    log = w.log_path("j")
+    with log.open("a", encoding="utf-8", newline="") as f:
+        f.write('{"t": 1, "e": {"ty')
+    w.retry("j")
+    move = core.move_job
+
+    def held(*a):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(core, "move_job", held)
+    w.tick()
+    size = log.stat().st_size
+    w.tick()
+    assert log.stat().st_size == size and not w.running
+    monkeypatch.setattr(core, "move_job", move)
+    run_until_idle(w)
+    assert len(core.replay_log(log).msgs) == 3
+    assert w.spent == pytest.approx(2 * sonnet_steps(3))
