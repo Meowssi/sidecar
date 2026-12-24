@@ -347,7 +347,8 @@ def test_cache_writes_are_counted_and_reserved():
     assert bound >= (size * 2.5 + body["max_output_tokens"] * 10) / 1e6
 
 
-def test_a_direct_job_waits_while_a_reservation_leaves_too_little(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cap, size", [(.71, 0), (1.9, 120_000)])
+def test_a_direct_job_waits_while_a_reservation_leaves_too_little(tmp_path, monkeypatch, cap, size):
     w = make(tmp_path, openai_key=OPENAI, cfg=core.Config(lanes={"main": 4}))
     release, sent = threading.Event(), threading.Event()
 
@@ -357,14 +358,21 @@ def test_a_direct_job_waits_while_a_reservation_leaves_too_little(tmp_path, monk
         return response()
 
     monkeypatch.setattr(responses.Request, "send", send)
-    w.set_key_cap("openai", .71)
+    w.set_key_cap("openai", cap)
+    (tmp_path / "big.txt").write_text("x" * size)
+    big = "model: gpt-6.3-astra\ninputs: big.txt\n"
+    reads = []
+    read = responses.read_files
+    monkeypatch.setattr(responses, "read_files", lambda run, *args: reads.append(run.job.id) or read(run, *args))
     drop(w, "a", job("model: gpt-6.3-astra"))
     w.tick()
     try:
         assert sent.wait(3)
-        assert .01 < w._room("openai") < .05
-        drop(w, "b", job("model: gpt-6.3-astra"))
-        w.tick()
+        assert (w._room("openai") > 1) == bool(size)
+        drop(w, "b", job(big))
+        for _ in range(3):
+            w.tick()
+        assert reads.count("b") == 1  # not read again on every tick
         assert set(w.running) == {"a"} and "reserved" in w.page_state()["queued"][0]["budget_wait"]
     finally:
         release.set()

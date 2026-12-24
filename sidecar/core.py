@@ -1498,7 +1498,7 @@ class Sidecar:
         self._ended: dict[str, tuple] = {}  # job id -> run id and its running/ files, kept until its charge is saved
         self._replays: dict[str, StreamState] = {}  # logs already read for jobs still to be recovered
         self._unwritten: dict[str, tuple] = {}  # job id -> its report's path and text, while that write fails
-        self._no_room: dict[str, str] = {}  # queued job id -> why its request does not fit yet; clears each tick
+        self._no_room: dict[str, tuple[int, float]] = {}  # queued job id -> its file's time and the room it did not fit
         self._told: set[str] = set()  # recovery problems already logged
         self._unsaved = False  # a charge is counted here but not in state.json yet
         self.state = self._load_state()
@@ -2129,7 +2129,8 @@ class Sidecar:
             self._clear_ended()
         self._write_records()
         self.waiting_room = False
-        self._no_room.clear()
+        if not any(key_slot(r.job.provider) == "codex" for r in self.running.values()):
+            self._no_room.clear()
         self.worktree_errors.clear()
         if self.usable_keys() and self.started and not (self._unrecovered or self.paused or self.cap_reached):
             for f in self.queued_files():
@@ -2171,12 +2172,11 @@ class Sidecar:
         # Re-checked before every start: the key's cap minus what is spent and what the jobs already
         # running have cost so far. One key running out never blocks jobs on the other.
         room = self._room(job.provider)
-        if room < _least_room(job.provider) and self.running:
+        slot = key_slot(job.provider)
+        busy = self.state["key_caps"][slot] is not None and any(key_slot(r.job.provider) == slot for r in self.running.values())
+        if room < _least_room(job.provider) and busy:
             self.waiting_room = True
         if self.budget_wait(job) or room < _least_room(job.provider) or self.worktree_block(job):
-            return True
-        if job.provider == "openai" and room < MIN_JOB_BUDGET and self._too_small(job, room):
-            self._no_room[f.stem] = "Waiting for reserved API spend to settle."
             return True
         if job.provider in self.cfg.worktrees:
             if any(r.job.provider == job.provider for r in self.running.values()):
@@ -2186,18 +2186,23 @@ class Sidecar:
             except ConfigError as exc:
                 self.worktree_errors[job.provider] = str(exc)
                 return True
+        if job.provider == "openai" and busy and self._too_small(f, job, room):
+            return True
         # Claude receives the remaining room as a separate CLI safety stop.
         self._start(f, job, room)
         return True
 
-    def _too_small(self, job: Job, room: float) -> bool:
-        """The room left beside running OpenAI jobs cannot hold this request. It can once they settle."""
-        if not any(key_slot(r.job.provider) == "codex" for r in self.running.values()):
-            return False
+    def _too_small(self, f: Path, job: Job, room: float) -> bool:
+        """The room left beside running OpenAI jobs cannot hold this request. It can once they settle.
+        Its input files are read again only when there is more room or the job file changed."""
         try:
+            changed = f.stat().st_mtime_ns
+            if self._no_room.get(f.stem, (0, 0.0)) >= (changed, room):
+                return True
             files = responses.read_files(SimpleNamespace(job=job, cwd=self.worktree(job.provider)), self.cfg.locked_paths, self.redact)
             responses.payload(job, files, JOB_RULES + "\n" + self.cfg.rules, PRICES[job.model], room, self.redact)
         except responses.NoRoom:
+            self._no_room[f.stem] = (changed, room)
             return True
         except (OSError, ValueError):
             pass  # the run reports what is wrong
@@ -3061,7 +3066,7 @@ class Sidecar:
             try:
                 j = parse_job(f.read_text(encoding="utf-8", errors="replace"), f.stem, self.cfg, self.default_provider)
                 queued.append({"id": f.stem, "title": self.redact(j.title), "provider": j.provider,
-                               "budget_wait": self.budget_wait(j) or self._no_room.get(f.stem, ""),
+                               "budget_wait": self.budget_wait(j) or ("Waiting for reserved API spend to settle." if f.stem in self._no_room else ""),
                                "key_limited": providers[key_slot(j.provider)]["limited"],
                                "blocked": self.provider_block(j.provider), "worktree": str(self.worktree(j.provider)),
                                "worktree_block": self.redact(self.worktree_block(j)), "model": j.model,

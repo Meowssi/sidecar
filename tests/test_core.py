@@ -1556,6 +1556,10 @@ def test_total_is_the_caps_added_up_and_a_key_needs_its_own(tmp_path):
     drop(w, "x", codex_job())
     w.tick()
     assert not w.running and "Set the OpenAI cap" in w.page_state()["queued"][0]["budget_wait"]
+    drop(w, "c", job_text(body="FAKE sleep=3"))
+    w.tick()
+    w.tick()
+    assert set(w.running) == {"c"} and not w.waiting_room  # the Claude job holds no OpenAI money
     w.set_key_cap("codex", 200)
     assert w.page_state()["cap"] == w.page_state()["headroom"] == 400
     run_until_idle(w)
@@ -1667,6 +1671,9 @@ def test_openai_cache_writes_are_priced():
     twice = {k: 2 * v for k, v in usage.items()}
     assert cost("gpt-6.2-sol", {**twice, "cache_write_input_tokens": 200_000}, ev["codex_totals"])[1] == got
     assert cost("gpt-6.2-sol", usage)[1][0] == pytest.approx(0.4 * 0.1 + 0.6 * 2.5)  # not reported: the dearer rate
+    for bad in ([], "", False, -1, 700_000):
+        ev = core.codex.event({"type": "turn.completed", "usage": {**usage, "cache_write_input_tokens": bad}}, "gpt-6.2-sol", "Done", {})
+        assert ev["is_error"] and "modelUsage" not in ev
     first = cost("gpt-6.2-sol", usage)[0]["codex_totals"]  # then reported: valid, and never under the bill
     assert cost("gpt-6.2-sol", {**twice, "cache_write_input_tokens": 100_000}, first)[1][0] == pytest.approx(0.4 * 0.1 + 0.6 * 2.5)
     assert cost("gpt-5.4-mini", usage)[1][0] == pytest.approx(0.4 * 0.075 + 0.6 * 0.75)
