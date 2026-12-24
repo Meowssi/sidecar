@@ -417,3 +417,15 @@ def test_cap_action_needs_real_booleans_and_numbers(live):
     for body in ({"cap": 5, "restart": "false"}, {"cap": True}, {"cap": None}):
         assert req(app, "POST", "/api/cap", body)[0] == 400
     assert app.state()["cap"] is None
+
+
+def test_nothing_starts_once_quit_was_clicked(live):
+    app, _, _ = live
+    app.act("setup/key", {"key": KEY})
+    app.act("cap", {"cap": 5})
+    core.atomic_write(app.w.dirs["queue"] / "j.md", "---\ntitle: Late\n---\nx")
+    with app.lock:
+        app.act("quit", {})
+        with pytest.raises(ValueError, match="closing"):
+            app.act("start", {})
+        assert not app.w.running

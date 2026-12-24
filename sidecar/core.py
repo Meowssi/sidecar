@@ -25,6 +25,7 @@ import math
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -511,6 +512,9 @@ def parse_job(text: str, job_id: str = "", cfg: Config | None = None, default_pr
     if inputs and provider != "openai":
         raise JobError("inputs requires the direct runner (provider: openai)")
     resume = meta.get("resume", "")
+    retry_outputs = project_paths("retry_outputs")
+    if retry_outputs and not resume:  # Retry would turn it into a wider scope than this job declared
+        raise JobError("retry_outputs is only for a follow-up; use outputs")
     if provider == "openai":
         if resume:
             raise JobError("OpenAI API jobs are stateless. Submit a new job with relevant context.")
@@ -533,7 +537,7 @@ def parse_job(text: str, job_id: str = "", cfg: Config | None = None, default_pr
         timeout_min=timeout,
         inputs=inputs,
         outputs=outputs,
-        retry_outputs=project_paths("retry_outputs"),
+        retry_outputs=retry_outputs,
     )
 
 
@@ -1362,18 +1366,23 @@ class Run:
     outputs_before: dict = field(default_factory=dict)  # job `outputs:` path -> its fingerprint at start
 
 
+UNREADABLE = "unreadable"
+
+
 def _fingerprint(p: Path) -> str | None:
     """What a declared output holds (None: missing). A changed date alone is not a changed file."""
     try:
+        info = p.stat()
+        if stat.S_ISDIR(info.st_mode):
+            return f"folder {info.st_mtime_ns}"
+        if not stat.S_ISREG(info.st_mode):  # opening a pipe or a device could block the scheduler
+            return UNREADABLE
         with p.open("rb") as f:
             return hashlib.file_digest(f, "sha256").hexdigest()
     except FileNotFoundError:
         return None
-    except OSError:  # a folder, or a file in use
-        try:
-            return str(p.stat().st_mtime_ns)
-        except OSError:
-            return None
+    except OSError:
+        return UNREADABLE
 
 
 # Plain words for each result, for the page and the reports.
@@ -1439,10 +1448,10 @@ class Sidecar:
         self.usage_file = self.root / "usage.jsonl"
         self._keys = sorted((key for key in (self.api_key, self.openai_key) if key), key=len, reverse=True)
         self.activity: list[dict] = []  # newest last
-        self._ledger_rows: list[tuple] = []  # charged, but ledger.csv could not be written yet
         self._reports: dict[str, tuple] = {}  # report path -> (mtime and size, its row for the page)
         self._lock = threading.RLock()
         self.state = self._load_state()
+        self._skip_written_records()
         if self.cap is not None:
             if self.state["cap"] is None:
                 self.state["count_since"] = datetime.now().isoformat(timespec="microseconds")
@@ -1479,10 +1488,15 @@ class Sidecar:
         key_caps = raw.get("key_caps") if isinstance(raw.get("key_caps"), dict) else {}
         key_spent = raw.get("key_spent") if cap and isinstance(raw.get("key_spent"), dict) else {}
         charged = raw.get("charged") if isinstance(raw.get("charged"), list) else []
+        pending = raw.get("pending") if isinstance(raw.get("pending"), list) else []
         par = raw.get("parallel")
         if not (isinstance(par, int) and not isinstance(par, bool) and 1 <= par <= MAX_PARALLEL):
             par = DEFAULT_PARALLEL
         return {
+            # Charged runs whose ledger row or usage record is not written yet.
+            "pending": [p for p in pending if isinstance(p, dict)
+                        and (p.get("row") is None or isinstance(p["row"], list) and len(p["row"]) == 6)
+                        and (p.get("usage") is None or isinstance(p["usage"], dict))],
             "charged": [c for c in charged if isinstance(c, str)][-CHARGED_KEPT:],
             "parallel": par,
             "provider": raw.get("provider") if raw.get("provider") in RUNNERS else None,
@@ -1495,7 +1509,7 @@ class Sidecar:
         }
 
     def save_state(self) -> None:
-        keys = ("cap", "count_since", "spent", "parallel", "provider", "key_caps", "key_spent", "unconfirmed", "charged")
+        keys = ("cap", "count_since", "spent", "parallel", "provider", "key_caps", "key_spent", "unconfirmed", "charged", "pending")
         keep = {k: self.state.get(k) for k in keys}
         atomic_write(self.root / "state.json", json.dumps(keep, indent=2) + "\n")
 
@@ -1714,33 +1728,63 @@ class Sidecar:
         count and the run id are saved in one write, so a crash neither loses nor repeats a charge.
         Never raises: a ledger that another program holds open must not hide spend from the caps."""
         now = datetime.now().isoformat(timespec="microseconds")
+        usage = {"time": now, "id": job_id, "title": self.redact(title), "provider": provider, "model": model,
+                 "cost": round(cost, 6), "priced": priced, "cost_source": "counted" if priced else "worst_case", "cost_note": note,
+                 "result": result, "tokens": live.tokens(), "agents": live.agent_rows(), "duration_s": round(duration, 1)}
         with self._lock:
             self._add_spend(provider, cost)
             self.state["charged"] = [*self.state["charged"], run_id][-CHARGED_KEPT:]
+            self.state["pending"].append({"row": [job_id, model, cost, duration, result, now], "usage": usage})
             try:
                 self.save_state()
             except OSError as e:
                 self.log(f"{job_id}: could not save the spend count ({type(e).__name__}); trying again at the next save")
-            self._ledger_rows.append((job_id, model, cost, duration, result, now))
-            if not self._write_ledger():
-                self.log(f"{job_id}: ledger.csv is in use or not writable. The cost counts toward the cap; its row is added when the file is free")
-        rec = {"time": now, "id": job_id, "title": self.redact(title), "provider": provider, "model": model,
-               "cost": round(cost, 6), "priced": priced, "cost_source": "counted" if priced else "worst_case", "cost_note": note,
-               "result": result, "tokens": live.tokens(), "agents": live.agent_rows(), "duration_s": round(duration, 1)}
-        try:
-            with self.usage_file.open("a", encoding="utf-8", newline="\n") as f:
-                f.write(json.dumps(rec) + "\n")
-        except OSError as e:
-            self.log(f"{job_id}: could not add it to usage.jsonl ({type(e).__name__})")
+            if not self._write_records():
+                self.log(f"{job_id}: ledger.csv or usage.jsonl is in use or not writable. The cost counts toward the cap; its record is added when the file is free")
 
-    def _write_ledger(self) -> bool:
-        while self._ledger_rows:
+    def _write_records(self) -> bool:
+        """Write the ledger rows and usage records still owed. They wait in state.json until then."""
+        pending = self.state["pending"]
+        if not pending:
+            return True
+        ok, wrote = True, False
+        for p in pending:
             try:
-                append_ledger(self.ledger, *self._ledger_rows[0])
+                if p.get("row"):
+                    append_ledger(self.ledger, *p["row"])
+                    p["row"], wrote = None, True
+                if p.get("usage"):
+                    with self.usage_file.open("a", encoding="utf-8", newline="\n") as f:
+                        f.write(json.dumps(p["usage"]) + "\n")
+                    p["usage"], wrote = None, True
             except OSError:
-                return False
-            self._ledger_rows.pop(0)
-        return True
+                ok = False
+        self.state["pending"] = [p for p in pending if p.get("row") or p.get("usage")]
+        if wrote:
+            try:
+                self.save_state()
+            except OSError:
+                pass  # a restart finds them already written
+        return ok
+
+    def _skip_written_records(self) -> None:
+        """After a crash between writing a record and saving that it was written."""
+        if not self.state["pending"]:
+            return
+        rows = {(r.get("time"), r.get("id")) for r in read_ledger(self.ledger)}
+        used = set()
+        if self.usage_file.exists():
+            for line in self.usage_file.read_text(encoding="utf-8").splitlines():
+                try:
+                    u = json.loads(line)
+                    used.add((u["time"], u["id"]))
+                except (ValueError, KeyError, TypeError):
+                    continue
+        for p in self.state["pending"]:
+            if p.get("row") and (p["row"][5], p["row"][0]) in rows:
+                p["row"] = None
+            if p.get("usage") and (p["usage"].get("time"), p["usage"].get("id")) in used:
+                p["usage"] = None
 
     def live_cost(self, provider: str | None = None) -> float:
         """What the running jobs have spent so far (not yet in self.spent)."""
@@ -1885,7 +1929,7 @@ class Sidecar:
 
     def tick(self) -> None:
         self._collect()
-        self._write_ledger()
+        self._write_records()
         cap = self.state["cap"]
         self._cap_check()
         self.waiting_room = False
@@ -1963,7 +2007,15 @@ class Sidecar:
         # An id the page can open, and never one whose finished report this would replace.
         base = re.sub(r"[^A-Za-z0-9_-]+", "-", f.stem).strip("-")[:100] or "job"
         job_id, n = base, 1
-        while (old := self.job_info(job_id)) and old["meta"].get("result") != "rejected":
+
+        def taken() -> bool:
+            queued = self.dirs["queue"] / f"{job_id}.md"
+            if job_id in self.running or (queued != f and queued.exists()):
+                return True
+            old = self.job_info(job_id)
+            return bool(old) and old["meta"].get("result") != "rejected"
+
+        while taken():
             n += 1
             job_id = f"{base}-{n}"
         report = f"---\nid: {job_id}\ntitle: {_short(f.stem)}\nresult: rejected\nreason: Bad job file: {reason}\ncost_usd: 0\n---\n\n## File\n\n{text}"
@@ -2166,6 +2218,7 @@ class Sidecar:
         try:
             check()
             files = responses.read_files(run, self.cfg.locked_paths, self.redact)
+            responses.check_drive(run, self.dirs["tmp"])
             rules = JOB_RULES + "\n" + self.cfg.rules
             body, bound = responses.payload(job, files, rules, PRICES[job.model], run.room, self.redact)
             run.reserved = bound
@@ -2355,8 +2408,12 @@ class Sidecar:
             if run.live.refused_edits:
                 not_done = f"file changes were refused ({', '.join(sorted(set(run.live.refused_edits)))})"
             else:
-                unchanged = [p for p, before in run.outputs_before.items() if _fingerprint(run.cwd / p) == before]
-                if unchanged:
+                after = {p: _fingerprint(run.cwd / p) for p in run.outputs_before}
+                unknown = [p for p, before in run.outputs_before.items() if UNREADABLE in (before, after[p])]
+                unchanged = [p for p, before in run.outputs_before.items() if after[p] == before]
+                if unknown:
+                    not_done = "these files it was to change could not be read to check them: " + ", ".join(unknown)
+                elif unchanged:
                     not_done = "these files it was to change are unchanged: " + ", ".join(unchanged)
                 elif NOT_DONE_RE.match(text):
                     not_done = "the runner reported incomplete work"

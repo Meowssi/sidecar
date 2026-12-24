@@ -321,3 +321,12 @@ def test_one_openai_key_and_cap_in_both_routes(live):
 def test_overlapping_match_is_ambiguous():
     with pytest.raises(responses.Failure):
         responses.checked_edits({"a.md": "aaa"}, ("a.md",), [{"path": "a.md", "before": "aa", "after": "b"}], str)
+
+
+def test_other_drive_is_refused_before_the_paid_request(tmp_path, monkeypatch):
+    calls = stub(monkeypatch, response())
+    monkeypatch.setattr(responses, "_drive", lambda p: str(p))
+    w = make(tmp_path, openai_key=OPENAI)
+    drop(w, "x", job("outputs: new.md"))
+    run_until_idle(w)
+    assert not calls and "same drive" in w.job_info("x")["sections"]["Report"] and not w.spent

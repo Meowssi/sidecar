@@ -232,16 +232,23 @@ def checked_edits(files, outputs, edits, redact):
     return changes
 
 
+def _drive(path):
+    return os.stat(path).st_dev
+
+
+def check_drive(run, tmp):
+    """Before the paid request: apply() moves finished files into place, which needs one filesystem."""
+    if any(_drive((run.cwd / name).parent) != _drive(tmp) for name in run.job.outputs):
+        raise Failure("Direct API edits need their checkout on the same drive as the project's .sidecar folder.")
+
+
 def apply(changes, files, run, locked, tmp, redact, check):
     if not changes:
         return
     staged = {}
     try:
         for name, text in changes.items():
-            # Moving into place needs one filesystem; a worktree can be on another drive.
-            folder = (run.cwd / name).parent
-            near = tmp if os.stat(tmp).st_dev == os.stat(folder).st_dev else folder
-            with tempfile.NamedTemporaryFile(dir=near, prefix=".sidecar-", delete=False) as f:
+            with tempfile.NamedTemporaryFile(dir=tmp, delete=False) as f:
                 staged[name] = Path(f.name)
                 f.write(text.encode("utf-8"))
         if files != read_files(run, locked, redact):

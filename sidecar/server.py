@@ -225,6 +225,8 @@ class App:
                 self.browsing.release()
         with self.lock:
             w = self.w
+            if self.quit.is_set() and name != "quit":
+                raise ValueError("Sidecar is closing.")
             if name == "project":
                 path = body.get("path")
                 if not isinstance(path, str) or not path.strip() or "\x00" in path:

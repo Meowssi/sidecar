@@ -970,10 +970,14 @@ def test_locked_ledger_still_counts_spend_and_catches_up(tmp_path, monkeypatch):
     assert w.job_info("j")["meta"]["result"] == "pass" and w.report_path("j").parent.name == "done"
     assert w.spent == pytest.approx(sonnet_steps(3))
     assert make(tmp_path, cap=None).spent == pytest.approx(sonnet_steps(3))
+    owed = (w.root / "state.json").read_bytes()
     monkeypatch.setattr(core, "append_ledger", write)
-    w.tick()
-    w.tick()
-    assert [r["id"] for r in core.read_ledger(w.ledger)] == ["j"]
+    for _ in range(2):  # a restart pays what is owed; a crash before noting it does not pay twice
+        (w.root / "state.json").write_bytes(owed)
+        w = make(tmp_path, cap=None)
+        w.tick()
+        assert [r["id"] for r in core.read_ledger(w.ledger)] == ["j"] and w.usage()["runs"] == 1
+        assert not w.state["pending"] and w.spent == pytest.approx(sonnet_steps(3))
 
 
 def test_bad_file_name_is_rejected_under_an_id_the_page_can_open(tmp_path):
@@ -1125,6 +1129,34 @@ def test_output_check_compares_contents(tmp_path):
     assert core._fingerprint(p) == before
     p.write_text("new")
     assert core._fingerprint(p) != before
+
+
+def test_output_that_cannot_be_read_is_not_a_change(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    (tmp_path / "a.md").write_text("x")
+    answers = iter(("digest", core.UNREADABLE))
+    monkeypatch.setattr(core, "_fingerprint", lambda p: next(answers))
+    drop(w, "j", job_text(extra="outputs: a.md\n"))
+    run_until_idle(w)
+    meta = w.job_info("j")["meta"]
+    assert meta["result"] == "not_done" and "could not be read" in meta["reason"]
+
+
+def test_retry_outputs_cannot_widen_a_new_job():
+    with pytest.raises(core.JobError):
+        core.parse_job(job_text(extra="retry_outputs: b.md\n"))
+
+
+def test_rejected_name_avoids_running_and_queued_jobs(tmp_path):
+    w = make(tmp_path)
+    w.set_parallel(1)
+    drop(w, "my-job", job_text(body="FAKE sleep=5"))
+    w.tick()
+    drop(w, "my-job-2", job_text())
+    drop(w, "my job", job_text())
+    w._reject(w.dirs["queue"] / "my job.md", "bad name")
+    assert w.job_info("my-job-3")["meta"]["result"] == "rejected"
+    w.kill_all()
 
 
 def test_front_matter_needs_a_whole_closing_line():

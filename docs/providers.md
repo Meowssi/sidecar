@@ -15,6 +15,7 @@ CLI session. Ask for focused changes using one replacement per output.
 The runner validates exact matches, checks for stale snapshots and parses
 Python, TOML and JSON outputs locally before writing. Each file is replaced
 individually. Inspect partial changes after interruption or disk errors.
+Outputs must be on the same drive as the project's `.sidecar/` folder.
 For tasks needing a test suite, run it separately or use a CLI runner.
 
 Retry takes fresh snapshots of the same paths. A cancelled request can still
