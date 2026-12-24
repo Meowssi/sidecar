@@ -2,9 +2,9 @@
 # Every setting is optional. Unknown settings stop Sidecar from starting.
 # Settings on the page can override this for jobs without a provider or model.
 default_provider = "claude"  # claude, codex or openai
-openai_model = "gpt-5.4-mini"  # direct Responses API, or gpt-5.4
+openai_model = "gpt-6.2-sol"  # direct Responses API: gpt-6.3-astra, gpt-6.1-terra, gpt-6-luna, gpt-5.4, gpt-5.4-mini
 openai_effort = "medium"  # low, medium, high, xhigh
-codex_model = "gpt-5.4-mini"  # or gpt-5.3-codex
+codex_model = "gpt-6.2-sol"  # or gpt-6.3-astra, gpt-6.1-terra, gpt-6-luna, gpt-5.4-mini, gpt-5.3-codex
 codex_effort = "medium"  # low, medium, high, xhigh
 
 # Shell commands jobs may run without asking. `*` matches any text; a trailing " *" also

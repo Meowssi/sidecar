@@ -12,7 +12,8 @@ SEND = responses.Request.send
 
 
 def job(extra="", body="Review the supplied files."):
-    return "---\nprovider: openai\ntitle: Check\n" + extra + "\n---\n" + body
+    model = "" if "model:" in extra else "model: gpt-5.4-mini\n"
+    return "---\nprovider: openai\ntitle: Check\n" + model + extra + "\n---\n" + body
 
 
 def response(edits=None, report="Done.", complete=True):
@@ -169,7 +170,7 @@ def test_shared_key_limit_and_independent_claude(tmp_path, monkeypatch):
     try:
         assert pending.wait(3)
         drop(w, "second", job())
-        drop(w, "cli", "---\ntitle: CLI\nprovider: codex\n---\nCheck")
+        drop(w, "cli", "---\ntitle: CLI\nprovider: codex\nmodel: gpt-5.4-mini\n---\nCheck")
         drop(w, "claude", job_text())
         w.tick()
         assert set(w.running) == {"first", "claude"}
@@ -179,7 +180,7 @@ def test_shared_key_limit_and_independent_claude(tmp_path, monkeypatch):
     wait_for(lambda: not w.running, w)
     assert len(w.page_state()["queued"]) == 2
     assert w.key_room("codex") == pytest.approx(.00502)
-    w.set_key_cap("codex", 1)
+    w.set_key_cap("codex", 2)
     run_until_idle(w)
     assert w.state["key_spent"]["codex"] == pytest.approx(.00498 * 2 + .0093)
 
@@ -213,7 +214,9 @@ def test_missing_usage_blocks_writes(tmp_path, monkeypatch):
     w = make(tmp_path, cap=None, openai_key=OPENAI)
     assert w.budget_wait(core.parse_job(job())) and w.page_state()["unconfirmed"] > 0
     assert not w.budget_wait(core.parse_job(job_text()))
-    w.set_cap(3, restart=True)
+    with pytest.raises(ValueError, match="missing OpenAI usage"):
+        w.start_fresh()
+    w.start_fresh(w.state["unconfirmed"])
     assert not w.reserved() and w.key_room("openai") == .05
 
 
@@ -310,7 +313,7 @@ def test_fixed_transport_and_shared_key_refusal(tmp_path, monkeypatch, status):
 def test_one_openai_key_and_cap_in_both_routes(live):
     app, vault, _ = live
     for name, data in [("provider", {"provider":"openai"}), ("setup/key", {"provider":"codex", "key":OPENAI}),
-                       ("key_cap", {"provider":"openai", "cap":3}), ("cap", {"cap":10})]:
+                       ("key_cap", {"provider":"openai", "cap":3})]:
         assert req(app, "POST", "/api/" + name, data)[0] == 200
     assert app.state()["default_provider"] == "openai" and app.state()["providers"]["codex"]["cap"] == 3
     assert app.w.key_for("openai") == vault.for_provider("codex").get() == OPENAI
@@ -330,3 +333,94 @@ def test_other_drive_is_refused_before_the_paid_request(tmp_path, monkeypatch):
     drop(w, "x", job("outputs: new.md"))
     run_until_idle(w)
     assert not calls and "same drive" in w.job_info("x")["sections"]["Report"] and not w.spent
+
+
+def test_cache_writes_are_counted_and_reserved():
+    u = {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 400, "cache_write_tokens": 500}, "output_tokens": 0}
+    st = core.StreamState()
+    st.feed({"type": "result", "modelUsage": responses.usage({"usage": u}, "gpt-6.2-sol")}, 0.0)
+    assert st.job_cost()[0] == pytest.approx((100 * 2 + 400 * .1 + 500 * 2.5) / 1e6)
+    del u["input_tokens_details"]["cache_write_tokens"]  # not reported: the dearer rate on newer models only
+    for model, wrote in (("gpt-6.2-sol", 600), ("gpt-5.4", 0)):
+        assert responses.usage({"usage": u}, model)[model]["cacheCreationEphemeral5mInputTokens"] == wrote
+    for bad in (700, False, [], "", None):
+        u["input_tokens_details"]["cache_write_tokens"] = bad
+        with pytest.raises(responses.Failure):
+            responses.usage({"usage": u}, "gpt-6.2-sol")
+    body, bound = responses.payload(core.parse_job(job("model: gpt-6.2-sol")), {}, "", core.PRICES["gpt-6.2-sol"], 5, lambda t: t)
+    size = len(json.dumps({k: v for k, v in body.items() if k != "max_output_tokens"}, ensure_ascii=False).encode())
+    assert bound >= (size * 2.5 + body["max_output_tokens"] * 10) / 1e6
+
+
+@pytest.mark.parametrize("cap, size", [(.71, 0), (1.9, 120_000)])
+def test_a_direct_job_waits_while_a_reservation_leaves_too_little(tmp_path, monkeypatch, cap, size):
+    w = make(tmp_path, openai_key=OPENAI, cfg=core.Config(lanes={"main": 4}))
+    release, sent = threading.Event(), threading.Event()
+
+    def send(self, *args):
+        sent.set()
+        release.wait(5)
+        return response()
+
+    monkeypatch.setattr(responses.Request, "send", send)
+    w.set_key_cap("openai", cap)
+    (tmp_path / "big.txt").write_text("x" * size)
+    big = "model: gpt-6.3-astra\ninputs: big.txt\n"
+    reads = []
+    read = responses.read_files
+    monkeypatch.setattr(responses, "read_files", lambda run, *args: reads.append(run.job.id) or read(run, *args))
+    drop(w, "a", job("model: gpt-6.3-astra"))
+    w.tick()
+    try:
+        assert sent.wait(3)
+        assert (w._room("openai") > 1) == bool(size)
+        drop(w, "b", job(big))
+        wait_for(lambda: "b" in w._no_room, w)
+        for _ in range(3):
+            w.tick()
+        assert reads.count("b") == 1  # not read again on every tick
+        assert set(w.running) == {"a"} and "reserved" in w.page_state()["queued"][0]["budget_wait"]
+    finally:
+        release.set()
+    run_until_idle(w)
+    assert w.job_info("b")["meta"]["result"] == "pass"
+
+
+def test_unaffordable_direct_jobs_stay_queued_and_do_not_block_others(tmp_path, monkeypatch):
+    w = make(tmp_path, openai_key=OPENAI, cfg=core.Config(lanes={"main": 4}))
+    monkeypatch.setattr(responses.Request, "send", lambda *args: response())
+    big = "model: gpt-6.3-astra"
+    drop(w, "a", job(big))
+    run_until_idle(w)
+    w.retry("a")
+    w.set_key_cap("openai", .07)
+    drop(w, "b", job(big))
+    drop(w, "c", job("model: gpt-6-luna"))
+    wait_for(lambda: w.report_path("c") and not w.running and len(w._no_room) == 2, w)
+    w.tick()
+    s = w.page_state()
+    assert not w.running and [q["id"] for q in s["queued"]] == ["a", "b"]
+    assert all("Raise the cap" in q["budget_wait"] for q in s["queued"])
+    assert not list(w.dirs["running"].iterdir()) and len(list(w.dirs["history"].iterdir())) == 1
+    w.set_key_cap("openai", 5)
+    run_until_idle(w)
+    assert all(w.job_info(name)["meta"]["result"] == "pass" for name in "abc")
+
+
+@pytest.mark.parametrize("blocked", ["queue", "running", "taken"])
+def test_a_job_that_cannot_go_back_to_the_queue_fails_and_keeps_its_old_report_archived(tmp_path, monkeypatch, blocked):
+    w = make(tmp_path, openai_key=OPENAI)
+    monkeypatch.setattr(responses.Request, "send", lambda *args: response())
+    drop(w, "a", job("model: gpt-6.3-astra"))
+    run_until_idle(w)
+    w.retry("a")
+    w.set_key_cap("openai", .07)
+    own = w._own_folder
+    w.tick()
+    monkeypatch.setattr(w, "_own_folder", lambda name: name != blocked and own(name))  # a link now
+    w.paused = True
+    if blocked == "taken":
+        drop(w, "a", job("model: gpt-6-luna"))  # a newer job with this id is waiting
+    wait_for(lambda: not w.running, w)
+    assert w.job_info("a")["meta"]["result"] == "fail" and not list(w.dirs["done"].iterdir())
+    assert len(list(w.dirs["history"].iterdir())) == 1 and len(list(w.dirs["queue"].iterdir())) == (blocked == "taken")

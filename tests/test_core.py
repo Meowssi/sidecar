@@ -44,7 +44,8 @@ def job_text(title="Job", model="sonnet", effort="medium", lane="main", body="Do
 
 
 def make(tmp_path, **kw):
-    kw.setdefault("cap", 190)
+    cap = kw.pop("cap", 190)  # the same cap on both keys, None keeps the saved ones
+    kw.setdefault("caps", None if cap is None else dict.fromkeys(core.PROVIDERS, cap))
     kw.setdefault("cfg", core.Config())
     return core.Sidecar(root=tmp_path / core.STATE_DIR_NAME, repo=tmp_path, claude_cmd=FAKE, api_key=KEY, **kw)
 
@@ -228,7 +229,7 @@ def test_no_cap_means_nothing_starts(tmp_path):
 
 def test_cap_stops_new_jobs(tmp_path):
     w = make(tmp_path, cap=190)
-    w.state["spent"] = 190.0
+    w.state["key_spent"]["claude"] = 190.0
     drop(w, "j", job_text())
     w.tick()
     assert not w.running and w.cap_reached
@@ -237,7 +238,7 @@ def test_cap_stops_new_jobs(tmp_path):
 
 def test_under_one_dollar_of_room_starts_nothing(tmp_path):
     w = make(tmp_path, cap=190)
-    w.state["spent"] = 189.5
+    w.state["key_spent"]["claude"] = 189.5
     drop(w, "j", job_text())
     w.tick()
     assert not w.running and w.cap_reached
@@ -247,7 +248,7 @@ def test_cap_counts_live_cost_and_stops_a_running_job(tmp_path):
     """Spent $18.90 of a $20 cap; each step costs about $0.50 (100k tokens on Opus). The third step
     passes the cap while the job runs, so Sidecar stops it and charges what it used."""
     w = make(tmp_path, cap=20)
-    w.state["spent"] = 18.9
+    w.state["key_spent"]["claude"] = w.state["spent"] = 18.9
     drop(w, "big", job_text(model="opus", body="FAKE tokens=100000 steps=6 sleep=6\nx"))
     w.tick()
     assert "big" in w.running
@@ -362,7 +363,7 @@ def test_bad_state_file_falls_back_to_defaults(tmp_path):
     root.mkdir()
     (root / "state.json").write_text('{"spent": NaN, "cap": -4}', encoding="utf-8")
     w = make(tmp_path, cap=None)
-    assert w.state["cap"] is None and w.state["spent"] == 0.0 and w.headroom() == 0.0
+    assert w.total_cap is None and w.state["spent"] == 0.0 and w.page_state()["headroom"] == 0.0
 
 
 # ---------- jobs at once ----------
@@ -405,7 +406,7 @@ def test_jobs_at_once_three_runs_three_together_across_lanes(tmp_path):
 def test_each_start_rechecks_room_against_running_jobs(tmp_path):
     """$2.50 of room, jobs at once 3: one job runs up its cost, so a second start sees less room."""
     w = make(tmp_path, cap=20)
-    w.state["spent"] = 17.5
+    w.state["key_spent"]["claude"] = 17.5
     drop(w, "a", job_text(model="opus", body="FAKE tokens=100000 steps=6 sleep=12\nx"))
     wait_for(lambda: "a" in w.running and w.live_cost() >= 1.6, w)
     drop(w, "b", job_text(body="x"))
@@ -543,7 +544,7 @@ CODEX_COST = (6000 * 0.75 + 4000 * 0.075 + 1000 * 4.50) / 1_000_000
 
 
 def codex_job(body="Work"):
-    return f"---\nprovider: codex\ntitle: Document exports\n---\n{body}\n"
+    return f"---\nprovider: codex\nmodel: gpt-5.4-mini\ntitle: Document exports\n---\n{body}\n"
 
 
 def test_provider_routing(tmp_path):
@@ -555,6 +556,8 @@ def test_provider_routing(tmp_path):
     assert core.parse_job(job_text(), cfg=cfg).provider == "claude"
     assert core.parse_job(job_text(model="gpt-5.4-mini")).provider == "codex"
     assert core.parse_job(codex_job(), cfg=cfg, default_provider="claude").provider == "codex"
+    for name in ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"):
+        assert core.parse_job(job_text(model=name)).provider == "codex" and name in core.PRICES
     for bad in ("provider: other", "provider: codex\nmodel: sonnet", "provider: codex\neffort: max",
                 "provider: claude\nmodel: gpt-5.4-mini", "resume: --last"):
         with pytest.raises(core.JobError):
@@ -660,15 +663,17 @@ def test_stop_codex_independently_and_keep_session(tmp_path):
 
 
 def test_codex_usage_required_and_shared_limit(tmp_path):
-    w = make(tmp_path, codex_cmd=FAKE_CODEX, openai_key=OPENAI, cap=1)
+    w = make(tmp_path, codex_cmd=FAKE_CODEX, openai_key=OPENAI, caps={"claude": 0.5, "codex": 1.0})
     w.set_parallel(1)
     drop(w, "a", codex_job())
     w.tick()
     drop(w, "b", job_text())
     assert w.lane_count("main") == 1
     wait_for(lambda: not w.running, w)
-    assert w.cap_reached and w.page_state()["queued"][0]["provider"] == "claude"
-    w.set_cap(10)
+    assert w.page_state()["queued"][0]["provider"] == "claude"
+    assert "Anthropic cap" in w.page_state()["queued"][0]["budget_wait"]
+    w.set_key_cap("claude", 10)
+    w.set_key_cap("codex", 10)
     drop(w, "bad", codex_job("broken"))
     run_until_idle(w)
     assert w.job_info("bad")["meta"]["result"] == "fail"
@@ -677,10 +682,11 @@ def test_codex_usage_required_and_shared_limit(tmp_path):
 
 def test_key_caps_skip_only_exhausted_runner_and_survive_restart(tmp_path):
     w = make(tmp_path, codex_cmd=FAKE_CODEX, openai_key=OPENAI)
-    w.set_key_cap("codex", 0.01)
+    w.set_key_cap("codex", 1)
     drop(w, "x", codex_job())
     run_until_idle(w)
-    assert w.key_room("codex") == pytest.approx(0.01 - CODEX_COST)
+    assert w.key_room("codex") == pytest.approx(1 - CODEX_COST)
+    w.set_key_cap("codex", 0.01)
     w = make(tmp_path, cap=None, codex_cmd=FAKE_CODEX, openai_key=OPENAI)
     w.set_key("sk-test-replacement", "codex")
     drop(w, "a", codex_job())
@@ -691,7 +697,7 @@ def test_key_caps_skip_only_exhausted_runner_and_survive_restart(tmp_path):
     assert state["providers"]["codex"]["used"] == pytest.approx(CODEX_COST)
     assert state["providers"]["claude"]["used"] == pytest.approx(sonnet_steps(3))
     assert not w.cap_reached
-    w.set_key_cap("codex", None)
+    w.set_key_cap("codex", 5)
     run_until_idle(w)
     assert w.spent == pytest.approx(2 * CODEX_COST + sonnet_steps(3))
     assert w.job_info("a")["meta"]["result"] == "pass"
@@ -710,7 +716,7 @@ def test_lower_key_cap_stops_only_its_running_jobs(tmp_path):
         assert w.running["c"].killed and not w.running["x"].killed
         wait_for(lambda: "c" not in w.running, w)
         meta = w.job_info("c")["meta"]
-        assert meta["result"] == "cap_lowered" and "Claude key" in meta["reason"]
+        assert meta["result"] == "cap_lowered" and "Anthropic spend cap" in meta["reason"]
         assert not w.cap_reached and w.key_room("claude") <= 0
         assert w.page_state()["providers"]["codex"]["used"] == 0
     finally:
@@ -725,18 +731,15 @@ def test_key_caps_backfill_existing_ledger_and_reset_with_project(tmp_path):
     assert w.state["key_spent"] == {"claude": 0.25, "codex": 0.15}
     w.set_key_cap("claude", 0.25)
     assert w.key_room("claude") == 0
-    w.set_cap(5)
-    assert w.key_room("claude") == 0
-    w.set_cap(5, restart=True)
+    w.start_fresh()
     w = make(tmp_path, cap=None)
     assert w.key_room("claude") == 0.25
     assert w.state["key_spent"] == {"claude": 0, "codex": 0}
     assert w.spent == 0 and sum(core.ledger_by_provider(w.ledger).values()) == pytest.approx(0.40)
 
 
-def test_project_cap_still_constrains_keys(tmp_path):
-    w = make(tmp_path, cap=2)
-    w.set_key_cap("claude", 10)
+def test_a_job_gets_the_room_under_its_own_cap(tmp_path):
+    w = make(tmp_path, caps={"claude": 2, "codex": 10})
     drop(w, "c", job_text())
     w.tick()
     assert w.running["c"].room == 2
@@ -749,7 +752,7 @@ def test_codex_config_protects_state_and_anchored_paths():
     import tomllib
 
     config = tomllib.loads(core.codex.config(("/secrets/**", "/package-lock.json")))
-    assert config["approval_policy"] == "never"
+    assert config["approval_policy"] == "never" and config["model_auto_compact_token_limit"] < 272_000
     paths = config["permissions"]["sidecar"]["filesystem"][":workspace_roots"]
     assert paths["."] == "write" and paths[".sidecar"] in {"deny", "read"}
     assert all(paths[p] == "read" for p in ("secrets", "package-lock.json", ".git", "sidecar.toml"))
@@ -769,7 +772,7 @@ def test_codex_restart_preserves_dispatched_runner(tmp_path):
     w2 = make(tmp_path, cap=None)
     meta = w2.job_info("x")["meta"]
     assert meta["result"] == "interrupted" and meta["session_id"] == sid
-    assert meta["provider"] == "codex" and meta["model"] == "gpt-5.4-mini"
+    assert meta["provider"] == "codex" and meta["model"] == core.codex.DEFAULT_MODEL
     w2.continue_job("x")
     assert w2.page_state()["queued"][0]["provider"] == "codex"
 
@@ -877,7 +880,7 @@ else:
         assert meta["result"] == "pass" and meta["worktree"] == str(folder)
         assert str(folder) in w.handover(name)
         assert not (folder / core.STATE_DIR_NAME).exists()
-    assert w.spent == pytest.approx(0.012 + 0.030)
+    assert w.spent == pytest.approx(0.035 + 0.030)
     assert w.usage()["runs"] == 2
 
 
@@ -1091,20 +1094,21 @@ def test_cache_write_split_reported_late_is_counted_once():
 
 def test_exactly_one_dollar_of_room_starts_a_job(tmp_path):
     w = make(tmp_path, cap=2.01)
-    w.state["spent"] = 1.01
+    w.state["key_spent"]["claude"] = 1.01
     drop(w, "j", job_text())
     w.tick()
     assert "j" in w.running
     run_until_idle(w)
 
 
-def test_missing_usage_hold_stops_a_running_job(tmp_path):
-    w = make(tmp_path, cap=10)
+def test_missing_usage_holds_only_the_openai_cap(tmp_path):
+    w = make(tmp_path, cap=10, codex_cmd=FAKE_CODEX, openai_key=OPENAI)
     drop(w, "j", job_text(body="FAKE sleep=20"))
-    wait_for(lambda: w.live_cost() > 0, w)
-    w.state["spent"], w.state["unconfirmed"] = 9.0, 1.25
+    drop(w, "x", codex_job("wait"))
+    wait_for(lambda: len(w.running) == 2, w)
+    w.state["key_spent"]["codex"], w.state["unconfirmed"] = 9.0, 1.25
     w.tick()
-    assert w.running["j"].killed and w.cap_reached
+    assert w.running["x"].killed and not w.running["j"].killed and not w.cap_reached
     w.kill_all()
 
 
@@ -1231,7 +1235,6 @@ def test_running_files_stay_until_the_charge_is_saved(tmp_path, monkeypatch, res
     monkeypatch.setattr(core, "atomic_write", write)
     if restart:
         w = make(tmp_path, cap=None)
-        w.set_cap(190)
         assert w.job_info("j")["meta"]["result"] == "pass"
     w.tick()
     w.tick()
@@ -1529,3 +1532,156 @@ def test_a_report_with_a_cost_releases_the_recovered_hold(tmp_path):
         crashed(w, "j")
         w._sidecar("j").write_text(json.dumps({"run_id": cost, "provider": "openai", "reserved": 3}))
         assert make(tmp_path, cap=None).state["unconfirmed"] == held
+
+
+@pytest.mark.parametrize("old, new", [
+    ({"cap": 200, "key_caps": {"claude": 200, "codex": 200}}, {"claude": 200, "codex": 200}),
+    ({"cap": 20, "key_caps": {"claude": 200, "codex": 5}}, {"claude": 20, "codex": 5}),
+    ({"cap": 20, "key_caps": {}}, {"claude": 20, "codex": None}),
+    ({"cap": 20, "provider": "openai"}, {"claude": None, "codex": 20}),
+    ({"cap": 20, "key_caps": {"codex": 5}}, {"claude": None, "codex": 5}),
+    ({"cap": None, "key_caps": {"codex": 5}, "spent": 3}, {"claude": None, "codex": None}),
+])
+def test_an_older_project_total_becomes_key_caps_and_never_allows_more_per_key(tmp_path, old, new):
+    w = make(tmp_path, cap=None)
+    (w.root / "state.json").write_text(json.dumps({"count_since": "2026-01-01", **old}))
+    for _ in range(2):  # and stays the same after it was saved in the new form
+        w = make(tmp_path, cap=None)
+        assert w.state["key_caps"] == new
+    assert w.total_cap == (sum(v or 0 for v in new.values()) or None)
+
+
+def test_total_is_the_caps_added_up_and_a_key_needs_its_own(tmp_path):
+    w = make(tmp_path, caps={"claude": 200}, codex_cmd=FAKE_CODEX, openai_key=OPENAI)
+    drop(w, "x", codex_job())
+    w.tick()
+    assert not w.running and "Set the OpenAI cap" in w.page_state()["queued"][0]["budget_wait"]
+    drop(w, "c", job_text(body="FAKE sleep=3"))
+    w.tick()
+    w.tick()
+    assert set(w.running) == {"c"} and not w.waiting_room  # the Claude job holds no OpenAI money
+    w.set_key_cap("codex", 200)
+    assert w.page_state()["cap"] == w.page_state()["headroom"] == 400
+    run_until_idle(w)
+    assert w.job_info("x")["meta"]["result"] == "pass"
+    assert w.page_state()["headroom"] == pytest.approx(400 - w.spent)
+
+
+def test_removing_a_cap_stops_that_keys_jobs_and_keeps_the_count(tmp_path):
+    w = make(tmp_path)
+    w.state["key_spent"]["claude"] = w.state["spent"] = 4.0
+    drop(w, "j", job_text(body="FAKE sleep=20"))
+    wait_for(lambda: "j" in w.running and w.running["j"].proc, w)
+    since = w.state["count_since"]
+    for p in core.PROVIDERS:
+        w.set_key_cap(p, None)
+    assert w.running["j"].killed
+    w.kill_all()
+    w = make(tmp_path, cap=None)
+    assert w.total_cap is None and w.spent >= 4 and "cap" in w.blocked_reason()
+    w.set_key_cap("claude", 5)
+    assert w.state["count_since"] == since and w.key_room("claude") <= 1
+
+
+def test_claude_jobs_share_a_cap_at_the_same_time(tmp_path):
+    w = make(tmp_path, cap=20)
+    for i in "ab":
+        drop(w, i, job_text(body="FAKE sleep=5"))
+    w.tick()
+    assert set(w.running) == {"a", "b"}
+    w.kill_all()
+
+
+def test_start_fresh_resets_counts_and_keeps_everything_else(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    for i in "ab":
+        drop(w, i, job_text())
+    run_until_idle(w)
+    drop(w, "bad", "not a job")
+    w.tick()
+    w.state["unconfirmed"] = 2.0
+    w.paused = True
+    drop(w, "next", job_text())
+    since, rows = w.state["count_since"], len(core.read_ledger(w.ledger))
+    save = w.save_state
+    monkeypatch.setattr(w, "save_state", lambda: (_ for _ in ()).throw(PermissionError()))
+    with pytest.raises(ValueError, match="Nothing was reset"):
+        w.start_fresh(2.0)
+    assert w.spent > 0 and len(w.jobs()) == 3 and w.state["unconfirmed"] == 2
+    monkeypatch.setattr(w, "save_state", save)
+    for stale in ({"since": "2026-01-01"}, {"finished": 2}, {"finished": "3"}, {"since": 5}):
+        with pytest.raises(ValueError):
+            w.start_fresh(2.0, **stale)
+    assert w.spent > 0 and len(w.jobs()) == 3
+    assert "3 finished jobs" in w.start_fresh(2.0, since, 3)
+    for w in (w, make(tmp_path, cap=None)):
+        s = w.page_state()
+        assert s["spent"] == s["unconfirmed"] == 0 and not s["jobs"] and s["cap"] == 380
+        assert s["count_since"] > since and [q["id"] for q in s["queued"]] == ["next"]
+        assert w.usage()["runs"] == 0
+    assert len(core.read_ledger(w.ledger)) == rows and len(list(w.dirs["history"].iterdir())) == 3
+
+
+def test_start_fresh_refuses_linked_folders_and_held_files(tmp_path):
+    from test_page import link_folder
+
+    w = make(tmp_path)
+    drop(w, "j", job_text())
+    run_until_idle(w)
+    spent = w.spent
+    w._ended["j"] = ("r", w.dirs["running"])  # a folder cannot be unlinked, like a held file
+    with pytest.raises(ValueError, match="holds"):
+        w.start_fresh()
+    w._ended.clear()
+    outside = tmp_path / "notes"
+    outside.mkdir()
+    (outside / "mine.md").write_text("x")
+    w.dirs["failed"].rmdir()
+    link_folder(w.dirs["failed"], outside)
+    with pytest.raises(ValueError, match="without links"):
+        w.start_fresh()
+    assert (outside / "mine.md").exists() and w.spent == spent and w.report_path("j")
+
+
+def test_a_key_and_its_cap_must_match_before_start(tmp_path):
+    w = make(tmp_path, caps={"codex": 5})
+    assert w.status_word() == "needs setup" and not w.page_state()["usable"]
+    assert "no spend cap" in w.blocked_reason()
+    w.set_key_cap("claude", 10)
+    w.set_key_cap("codex", None)
+    w.state["unconfirmed"] = 5.0
+    assert w.page_state()["usable"] and w.page_state()["headroom"] == 10
+
+
+def test_start_fresh_waits_for_running_jobs(tmp_path):
+    w = make(tmp_path)
+    drop(w, "j", job_text(body="FAKE sleep=20"))
+    w.tick()
+    with pytest.raises(ValueError, match="running jobs"):
+        w.start_fresh()
+    w.kill_all()
+
+
+def test_openai_cache_writes_are_priced():
+    def cost(model, usage, previous=None):
+        ev = core.codex.event({"type": "turn.completed", "usage": usage}, model, "Done", previous or {})
+        st = core.StreamState()
+        st.feed(ev, 0.0)
+        return ev, st.job_cost()
+
+    usage = {"input_tokens": 1_000_000, "cached_input_tokens": 400_000, "output_tokens": 0}
+    ev, got = cost("gpt-6.2-sol", {**usage, "cache_write_input_tokens": 100_000})
+    assert got == (pytest.approx(0.5 * 2 + 0.4 * 0.1 + 0.1 * 2.5), True)
+    twice = {k: 2 * v for k, v in usage.items()}
+    assert cost("gpt-6.2-sol", {**twice, "cache_write_input_tokens": 200_000}, ev["codex_totals"])[1] == got
+    assert cost("gpt-6.2-sol", usage)[1][0] == pytest.approx(0.4 * 0.1 + 0.6 * 2.5)  # not reported: the dearer rate
+    for bad in ([], "", False, -1, 700_000):
+        assert cost("gpt-6.2-sol", {**usage, "cache_write_input_tokens": bad})[1][0] == pytest.approx(0.4 * 0.1 + 0.6 * 2.5)
+    high = {"input": 600_000, "cache": 400_000, "output": 0, "write": 500_000}  # the write total then falls
+    ev, got = cost("gpt-6.2-sol", {**twice, "cache_write_input_tokens": 100_000}, high)
+    assert got[0] == pytest.approx(0.4 * 0.1 + 0.6 * 2.5) and ev["codex_totals"]["write"] is None
+    first = cost("gpt-6.2-sol", usage)[0]["codex_totals"]  # then reported: valid, and never under the bill
+    assert cost("gpt-6.2-sol", {**twice, "cache_write_input_tokens": 100_000}, first)[1][0] == pytest.approx(0.4 * 0.1 + 0.6 * 2.5)
+    assert cost("gpt-5.4-mini", usage)[1][0] == pytest.approx(0.4 * 0.075 + 0.6 * 0.75)
+    old = {"input": 600_000, "cache": 400_000, "output": 0}  # saved by an earlier version
+    assert cost("gpt-5.4-mini", twice, old)[1][0] == pytest.approx(0.4 * 0.075 + 0.6 * 0.75)

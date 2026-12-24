@@ -62,6 +62,7 @@ def key_slot(provider: str) -> str:
     return "codex" if provider == "openai" else provider
 
 
+KEY_NAMES = {"claude": "Anthropic", "codex": "OpenAI"}
 PROVIDER_MODELS = {"claude": MODELS, "codex": codex.MODELS, "openai": responses.MODELS}
 PROVIDER_EFFORTS = {"claude": EFFORTS, "codex": codex.EFFORTS, "openai": responses.EFFORTS}
 DEFAULT_LANES = {"main": 2}  # sidecar.toml [lanes] replaces this
@@ -69,7 +70,8 @@ DEFAULT_PARALLEL = 3  # "jobs at once": total running jobs across all lanes (sav
 MAX_PARALLEL = 10
 DEFAULT_TIMEOUT_MIN = 60.0
 MAX_TIMEOUT_MIN = 240.0
-MIN_JOB_BUDGET = 1.0  # below this much room under the cap no job starts
+MIN_JOB_BUDGET = 1.0  # below this much room under its key's cap no CLI job starts
+MIN_DIRECT_BUDGET = 0.01  # the same for direct API requests, whose cost is bounded before they are sent
 KILL_WAIT_S = 30  # every wait after a kill has this timeout
 MAX_OUTPUT_BYTES = 8 * 1024 * 1024  # tail of a child's stdout/stderr that is kept
 MAX_LOG_LINE = 200_000  # one stream event kept in the job log, after redaction
@@ -176,9 +178,9 @@ class Config:
     default_model: str = "sonnet"
     default_effort: str = "medium"
     default_provider: str = "claude"
-    codex_model: str = codex.MODELS[0]
+    codex_model: str = codex.DEFAULT_MODEL
     codex_effort: str = "medium"
-    openai_model: str = responses.MODELS[0]
+    openai_model: str = responses.DEFAULT_MODEL
     openai_effort: str = "medium"
     worktrees: dict[str, Path] = field(default_factory=dict)  # validated, absolute provider checkouts
 
@@ -338,7 +340,7 @@ def readme_for_claude(cfg: Config | None = None) -> str:
         "## How to hand over work\n\n"
         "- Write one job file per job into `.sidecar/queue/<id>.md` (id: lowercase words and dashes), whole, in one step.\n"
         "- Jobs run only after the owner clicks Start on Sidecar's page; until then they wait in the queue.\n"
-        "- The project spend cap covers every job. Each key can also have a cap. Codex usage arrives at turn end and may exceed either cap.\n"
+        "- Each key has its own spend cap. A job waits when its key has no cap or too little left. Codex usage arrives at turn end and may exceed the cap.\n"
         "- Each job starts fresh: put everything it needs in the brief (task, files, the one check that proves it).\n"
         f"{locations}"
         "- Jobs never commit or push. Review changes in the working folder listed in each report.\n"
@@ -354,7 +356,7 @@ def readme_for_claude(cfg: Config | None = None) -> str:
         "For independent work, you can run jobs in parallel using `provider: claude` on one and `provider: codex` on another. "
         "Keep edits separate when jobs share a checkout. "
         "Omit provider and model for the Settings default. A model alone selects its runner, "
-        "and gpt-5.4-mini alone keeps its legacy Codex routing. "
+        "and an OpenAI model alone runs in Codex CLI (gpt-5.4 alone: direct API). "
         f"Claude models: {', '.join(MODELS)} (default {cfg.default_model}, effort {cfg.default_effort}). "
         f"Codex models: {', '.join(codex.MODELS)} (default {cfg.codex_model}, effort {cfg.codex_effort}). "
         f"Direct OpenAI API: use `provider: openai` with {', '.join(responses.MODELS)} "
@@ -1375,8 +1377,7 @@ class Run:
     launched: bool = False  # claude was started (it may have spent)
     charged: bool = False  # its cost is in the ledger
     stopped_by_user: bool = False
-    stopped_for_cap: bool = False  # the cap was lowered below what the running jobs hold
-    stopped_for_key_cap: bool = False
+    stopped_for_cap: bool = False  # its key's cap was reached, lowered or removed
     request: responses.Request | None = field(default=None, repr=False)
     reserved: float = 0.0
     codex_message: str = ""
@@ -1385,6 +1386,7 @@ class Run:
     key: str = field(default="", repr=False)  # the key this job was started with (redacted even after a key change)
     live: StreamState = field(default_factory=StreamState)
     brief: str = ""  # the original brief (a continuation's body is only the new message)
+    no_room: bool = False  # a direct request that did not fit under the cap; never sent
     history: str = ""  # path of the earlier report a continuation or retry replaced
     outputs_before: dict = field(default_factory=dict)  # job `outputs:` path -> its fingerprint at start
     outputs_after: dict = field(default_factory=dict)  # the same, once the program has ended
@@ -1418,6 +1420,14 @@ def _same_print(a, b) -> bool:
     if isinstance(a, tuple) and isinstance(b, tuple):
         return a[0] == b[0] if a[0] and b[0] else a[1:] == b[1:]
     return a == b
+
+
+def upper_first(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
+def _least_room(provider: str) -> float:
+    return MIN_DIRECT_BUDGET if provider == "openai" else MIN_JOB_BUDGET
 
 
 # Plain words for each result, for the page and the reports.
@@ -1456,7 +1466,7 @@ class Sidecar:
     repo: Path  # the project folder jobs run in
     claude_cmd: list[str]
     api_key: str = field(repr=False)
-    cap: float | None = None  # sets the cap; None keeps the saved one (no default: the user types it)
+    caps: dict | None = None  # sets key caps; None keeps the saved ones (no default: the user types them)
     cfg: Config | None = None  # sidecar.toml; None reads it from the project folder
     permission_mode: str = DEFAULT_PERMISSION_MODE
     started: bool = True  # the page creates Sidecar with False; nothing runs until Start
@@ -1488,16 +1498,15 @@ class Sidecar:
         self._ended: dict[str, tuple] = {}  # job id -> run id and its running/ files, kept until its charge is saved
         self._replays: dict[str, StreamState] = {}  # logs already read for jobs still to be recovered
         self._unwritten: dict[str, tuple] = {}  # job id -> its report's path and text, while that write fails
+        self._no_room: dict[str, tuple[int, float]] = {}  # queued direct job id -> its file's time and the room it did not fit
         self._told: set[str] = set()  # recovery problems already logged
         self._unsaved = False  # a charge is counted here but not in state.json yet
         self.state = self._load_state()
         self._unchecked = bool(self.state["pending"])  # a crash may have come after writing these
-        if self.cap is not None:
-            if self.state["cap"] is None:
-                self.state["count_since"] = datetime.now().isoformat(timespec="microseconds")
-                self.state["spent"] = 0.0
-            self.state["cap"] = float(self.cap)
-        if self.state["cap"] is not None:
+        if self.caps is not None:
+            self.state["key_caps"].update({p: float(v) for p, v in self.caps.items()})
+            self._begin_count()
+        if self.total_cap is not None or self.state["count_since"]:
             recorded = ledger_by_provider(self.ledger, self.state["count_since"])
             for p in PROVIDERS:
                 self.state["key_spent"][p] = max(self.state["key_spent"][p], recorded[p])
@@ -1525,12 +1534,19 @@ class Sidecar:
             raw = {}  # a file that cannot be read raises instead: saving defaults over it would lose the caps
         if not isinstance(raw, dict):
             raw = {}
-        cap = _state_number(raw.get("cap"), None)
-        if cap is not None and cap <= 0:
-            cap = None
-        since = raw.get("count_since")
+        since = raw.get("count_since") if isinstance(raw.get("count_since"), str) else None
         key_caps = raw.get("key_caps") if isinstance(raw.get("key_caps"), dict) else {}
-        key_spent = raw.get("key_spent") if cap and isinstance(raw.get("key_spent"), dict) else {}
+        key_caps = {p: _state_number(key_caps.get(p), None) or None for p in PROVIDERS}
+        old_cap = _state_number(raw.get("cap"), None)  # earlier versions: one total, with optional key caps inside it
+        if "cap" in raw and not old_cap:
+            key_caps, since = dict.fromkeys(PROVIDERS), None  # nothing could start without that total
+        elif old_cap and not any(key_caps.values()):
+            provider = raw.get("provider") if raw.get("provider") in RUNNERS else self.cfg.default_provider
+            key_caps[key_slot(provider)] = old_cap
+        elif old_cap:
+            key_caps = {p: v and min(v, old_cap) for p, v in key_caps.items()}
+        counting = bool(since or any(key_caps.values()))
+        key_spent = raw.get("key_spent") if counting and isinstance(raw.get("key_spent"), dict) else {}
         charged = raw.get("charged") if isinstance(raw.get("charged"), list) else []
         pending = raw.get("pending") if isinstance(raw.get("pending"), list) else []
         par = raw.get("parallel")
@@ -1544,16 +1560,15 @@ class Sidecar:
             "charged": [c for c in charged if isinstance(c, str)],
             "parallel": par,
             "provider": raw.get("provider") if raw.get("provider") in RUNNERS else None,
-            "cap": cap,
-            "key_caps": {p: _state_number(key_caps.get(p), None) for p in PROVIDERS},
-            "unconfirmed": _state_number(raw.get("unconfirmed"), 0.0) if cap else 0.0,
+            "key_caps": key_caps,
+            "unconfirmed": _state_number(raw.get("unconfirmed"), 0.0) if counting else 0.0,
             "key_spent": {p: _state_number(key_spent.get(p), 0.0) for p in PROVIDERS},
-            "count_since": since if isinstance(since, str) and cap is not None else None,
-            "spent": _state_number(raw.get("spent"), 0.0) if cap is not None else 0.0,
+            "count_since": since,
+            "spent": _state_number(raw.get("spent"), 0.0) if counting else 0.0,
         }
 
     def save_state(self) -> None:
-        keys = ("cap", "count_since", "spent", "parallel", "provider", "key_caps", "key_spent", "unconfirmed", "charged", "pending")
+        keys = ("count_since", "spent", "parallel", "provider", "key_caps", "key_spent", "unconfirmed", "charged", "pending")
         with self._lock:
             keep = {k: self.state.get(k) for k in keys}
             atomic_write(self.root / "state.json", json.dumps(keep, indent=2) + "\n")
@@ -1617,38 +1632,77 @@ class Sidecar:
         if key and key not in self._keys:
             self._keys = sorted([*self._keys, key], key=len, reverse=True)
 
-    def set_cap(self, cap: float, restart: bool = False) -> None:
-        """Set the spend cap. The count restarts from $0 when asked, or when no cap was set yet.
-        The ledger keeps every row either way."""
-        if not (_finite_number(cap) and 0 < cap <= 1_000_000):
-            raise ValueError("the cap must be a number of dollars above 0")
-        with self._lock:
-            if restart or self.state["cap"] is None:
-                self.state["count_since"] = datetime.now().isoformat(timespec="microseconds")
-                self.state["spent"] = 0.0
-                self.state["key_spent"] = dict.fromkeys(PROVIDERS, 0.0)
-                self.state["unconfirmed"] = 0.0
-            self.state["cap"] = float(cap)
-            self.save_state()
-        self.log(f"Spend cap set to ${cap:.2f}" + (", count restarted from $0" if restart else ""))
-        # A running job is charged in the window it ends in, so the new cap must hold spent plus
-        # what the running jobs have spent so far; if it does not, they are all stopped.
-        self._cap_check()
+    @property
+    def total_cap(self) -> float | None:
+        """The key caps added up, for the page. Each cap is enforced on its own key."""
+        caps = [c for c in self.state["key_caps"].values() if c is not None]
+        return round(sum(caps), 2) if caps else None
+
+    def usable_keys(self) -> list[str]:
+        """The keys that jobs can run on: saved, and with a cap."""
+        return [p for p in PROVIDERS if self.state["key_caps"][p] is not None and self.key_for(p)]
+
+    def _begin_count(self) -> None:
+        if not self.state["count_since"]:
+            self.state["count_since"] = datetime.now().isoformat(timespec="microseconds")
 
     def set_key_cap(self, provider: str, amount: float | None) -> None:
-        """A per-project limit on a provider slot. Rotating its key keeps the count."""
+        """The most this project may spend on a key. None: jobs on that key stop and wait. The count stays."""
         if provider not in RUNNERS:
             raise ValueError("provider must be claude, codex or openai")
         provider = key_slot(provider)
         if amount is not None and not (isinstance(amount, (int, float)) and not isinstance(amount, bool)
                                        and 0.01 <= amount <= 1_000_000 and amount == round(amount, 2)):
-            raise ValueError("enter a key cap between $0.01 and $1,000,000 with at most two decimal places")
+            raise ValueError("enter a cap between $0.01 and $1,000,000 with at most two decimal places")
         with self._lock:
             self.state["key_caps"][provider] = amount
+            self._no_room.clear()
+            self._begin_count()
             self.save_state()
             self._cap_check()
-        name = "OpenAI" if provider == "codex" else "Anthropic"
-        self.log(f"{name} key cap " + ("removed." if amount is None else f"set to ${amount:.2f}."))
+        self.log(f"{KEY_NAMES[provider]} spend cap " + ("removed" if amount is None else f"set to ${amount:.2f}"))
+
+    def start_fresh(self, unconfirmed: float = 0.0, since: str | None = None, finished: int | None = None) -> str:
+        """Count spend from $0 again and move finished jobs out of the list. Caps, queued jobs, the
+        ledger and every report are kept. `unconfirmed`, `since` and `finished`: the missing usage, count date and number of finished
+        jobs that the user was shown."""
+        if not (_finite_number(unconfirmed) and unconfirmed >= 0 and (since is None or isinstance(since, str))
+                and (finished is None or type(finished) is int)):
+            raise ValueError("bad value for start fresh")
+        if self.state["unconfirmed"] > unconfirmed + 1e-6 and not self.running:
+            raise ValueError(f"${self.state['unconfirmed']:.2f} is held for missing OpenAI usage. Check billing, then start fresh again.")
+        if self.running:
+            raise ValueError("Wait for running jobs to finish, or stop them, then start fresh.")
+        self._clear_ended()
+        if self._unrecovered or self._unwritten or self._unsaved or self._ended:
+            # Its files would bring the job back into the list after a restart.
+            raise ValueError("Another program holds a finished job's files. Close it, then start fresh.")
+        if not all(self._own_folder(name) for name in ("done", "failed", "history")):
+            raise ValueError("Restore this project's .sidecar folders without links, then start fresh.")
+        if (since is not None and since != self.state["count_since"]) or (finished is not None and len(self._report_files({f.stem for f in self.queued_files()})) > finished):
+            raise ValueError("Jobs or counts changed meanwhile. Check them, then start fresh again.")
+        with self._lock:
+            before = dict(self.state)
+            self.state.update(count_since=datetime.now().isoformat(timespec="microseconds"), spent=0.0,
+                              key_spent=dict.fromkeys(PROVIDERS, 0.0), unconfirmed=0.0)
+            try:
+                self.save_state()
+            except OSError:
+                self.state = before
+                raise ValueError("Could not save. Nothing was reset. Try again.") from None
+            moved = held = 0
+            for job_id in {f.stem for folder in ("done", "failed") for f in self.dirs[folder].glob("*.md")}:
+                try:
+                    self._archive_reports(job_id)
+                    moved += 1
+                except OSError:
+                    held += 1
+            self.activity.clear()
+            self._no_room.clear()
+            self._cap_check()
+        text = f"Started fresh: counts are at $0 and {moved} finished job{'' if moved == 1 else 's'} moved to .sidecar/history"
+        self.log(text + (f". {held} could not be moved because another program holds them; start fresh again later" if held else ""))
+        return self.message
 
     def set_parallel(self, n) -> None:
         """Jobs at once: a total cap on running jobs across all lanes (lane limits still apply).
@@ -1926,10 +1980,11 @@ class Sidecar:
                    if not r.charged and (provider is None or key_slot(r.job.provider) == key_slot(provider)))
 
     def key_room(self, provider: str) -> float:
+        """Left under this key's cap after measured spend. No cap means nothing may run: 0."""
         provider = key_slot(provider)
         cap = self.state["key_caps"][provider]
         if cap is None:
-            return math.inf
+            return 0.0
         return round(cap - self.state["key_spent"][provider] - self.live_cost(provider), 6)
 
     def reserved(self, provider: str | None = None) -> float:
@@ -1938,23 +1993,17 @@ class Sidecar:
         return hold + sum(max(0, r.reserved - self.run_cost(r)[0]) for r in self.running.values()
                    if r.reserved and not r.charged and (provider is None or key_slot(r.job.provider) == key_slot(provider)))
 
-    def _room(self, provider: str) -> tuple[float, float]:
-        """(left in the project, left on the key) after measured spend and reservations. Each running
-        job is read once: its cost can move from reserved to measured between two reads."""
+    def _room(self, provider: str) -> float:
+        """Left under this key's cap after measured spend and reservations. Each running job is read
+        once: its cost can move from reserved to measured between two reads."""
         slot = key_slot(provider)
-        cap, key_cap = self.state["cap"], self.state["key_caps"][slot]
-        project = (cap or 0.0) - self.spent - self.state["unconfirmed"]
-        key = math.inf if key_cap is None else key_cap - self.state["key_spent"][slot]
+        room = (self.state["key_caps"][slot] or 0.0) - self.state["key_spent"][slot]
         if slot == "codex":
-            key -= self.state["unconfirmed"]
+            room -= self.state["unconfirmed"]
         for r in self.running.values():
-            if r.charged:
-                continue
-            held = max(r.reserved, self.run_cost(r)[0])
-            project -= held
-            if key_slot(r.job.provider) == slot:
-                key -= held
-        return round(project, 6), round(key, 6)
+            if not r.charged and key_slot(r.job.provider) == slot:
+                room -= max(r.reserved, self.run_cost(r)[0])
+        return round(room, 6)
 
     def budget_wait(self, job: Job) -> str:
         # Protect direct snapshots against declared writers in the same checkout.
@@ -1967,56 +2016,54 @@ class Sidecar:
                 if writes.intersection(Path(p).as_posix().casefold() for p in (*reader.inputs, *reader.outputs)):
                     return "Waiting for another job using the same files."
         slot = key_slot(job.provider)
+        if self.state["key_caps"][slot] is None:
+            return f"Set the {KEY_NAMES[slot]} cap in Settings to run this job."
         same = [r for r in self.running.values() if key_slot(r.job.provider) == slot]
         # A Codex turn is not bounded by a CLI dollar limit. Do not promise its
         # remaining allowance to a second OpenAI job before the turn reports.
         if slot == "codex" and same and (job.provider == "codex" or any(r.job.provider == "codex" for r in same)):
             return "Waiting for OpenAI usage from the current job."
-        if slot == "claude" and self.state["key_caps"][slot] is not None and same:
-            return "Waiting for the current Claude key budget to settle."
-        project, key = self._room(slot)
-        if self.reserved() and (project < MIN_JOB_BUDGET or key < 0.01):
-            if self.state["unconfirmed"] and not self.running:
+        least = _least_room(job.provider)
+        if self._room(slot) >= least:
+            return ""
+        if self.reserved(slot):
+            if self.state["unconfirmed"] and not same:
                 return "Missing OpenAI usage is holding funds. Review the reservation in Settings."
             return "Waiting for reserved API spend to settle."
-        return ""
-
-    def headroom(self) -> float:
-        if self.state["cap"] is None:
-            return 0.0  # no cap typed yet: nothing may start
-        return round(float(self.state["cap"]) - self.spent - self.live_cost(), 6)
+        left = f"less than ${least:g} is left under the {KEY_NAMES[slot]} cap"
+        if same:
+            return f"Waiting: {left} while its jobs run."
+        return f"{upper_first(left)}. Raise the cap or start fresh in Settings."
 
     def _cap_check(self) -> None:
-        """Stop all jobs at the project limit, or just the jobs using an exhausted key."""
-        cap = self.state["cap"]
-        if cap is None:
-            self.cap_reached = False
-            return
+        """Stop the jobs of every key that has reached its cap."""
         victims = []
         with self._lock:
-            # Missing OpenAI usage may be real spend, so it limits every running job as well.
-            lost = self.state["unconfirmed"]
-            self.cap_reached = self.headroom() <= lost
-            exhausted = {p for p in PROVIDERS if self.key_room(p) <= (lost if p == "codex" else 0)}
+            # Missing OpenAI usage may be real spend, so it holds part of that key's cap.
+            lost = {"claude": 0.0, "codex": self.state["unconfirmed"]}
             for run in self.running.values():
-                below_hold = run.reserved and (self.reserved() > self.headroom() + 1e-6 or
-                    self.reserved(run.job.provider) > self.key_room(run.job.provider) + 1e-6)
-                if not run.killed and (self.cap_reached or key_slot(run.job.provider) in exhausted or below_hold):
-                    run.stopped_for_cap = True
-                    run.stopped_for_key_cap = not self.cap_reached and self.reserved() <= self.headroom() + 1e-6
-                    run.killed = True
+                slot = key_slot(run.job.provider)
+                room = self.key_room(slot)
+                if not run.killed and (room <= lost[slot] or (run.reserved and self.reserved(slot) > room + 1e-6)):
+                    run.stopped_for_cap = run.killed = True
                     victims.append(run)
+            busy = {key_slot(r.job.provider) for r in self.running.values() if not r.killed}
+            usable = self.usable_keys()
+            # The OpenAI key can still send a small direct request when too little is left for a CLI job.
+            least = {"claude": MIN_JOB_BUDGET, "codex": MIN_DIRECT_BUDGET}
+            self.cap_reached = bool(usable) and all(p not in busy and self._room(p) < least[p] for p in usable)
         for run in victims:
             self._kill_run(run)
-            scope = run.job.provider + " key" if run.stopped_for_key_cap else "project"
-            self.log(f"{run.job.id}: stopped, the {scope} spend cap was reached")
+            self.log(f"{run.job.id}: stopped, the {KEY_NAMES[key_slot(run.job.provider)]} spend cap was reached")
 
     def blocked_reason(self) -> str:
         """Why no new job starts right now, in plain words ('' when jobs may start)."""
-        if self.state["cap"] is None:
+        if self.total_cap is None:
             return "No spend cap yet. Type one to start."
         if not self.has_key():
             return "No API key saved."
+        if not self.usable_keys():
+            return "The key you saved has no spend cap. Set one in Settings."
         if not self.started:
             return "Waiting for you to click Start."
         if all(self.provider_block(p) for p in PROVIDERS):
@@ -2026,7 +2073,7 @@ class Sidecar:
         if self.paused:
             return "Paused."
         if self.cap_reached:
-            return f"The spend cap is reached, or less than ${MIN_JOB_BUDGET:.0f} is left under it. No new jobs start until you raise it."
+            return f"The spend cap is reached, or less than ${MIN_JOB_BUDGET:.0f} is left under it. No new jobs start until you raise it or start fresh."
         if self.waiting_room:
             return f"Waiting: less than ${MIN_JOB_BUDGET:.0f} is left under the cap while jobs run. The next job starts if one ends cheaper, or when you raise the cap."
         return ""
@@ -2038,14 +2085,17 @@ class Sidecar:
                 "Another program holds its files.")
 
     # ---- queue
-    def queue_error(self) -> str:
-        """A link or junction may replace a project's queue while the dashboard is open."""
-        queue = self.dirs["queue"]
+    def _own_folder(self, name: str) -> bool:
+        """A link or junction may replace one of a project's folders while the dashboard is open."""
+        folder = self.dirs[name]
         try:
-            if queue.is_dir() and queue.resolve(strict=True) == queue.absolute():
-                return ""
+            return folder.is_dir() and folder.resolve(strict=True) == folder.absolute()
         except (OSError, RuntimeError):
-            pass
+            return False
+
+    def queue_error(self) -> str:
+        if self._own_folder("queue"):
+            return ""
         return "Queue unavailable. Restore this project's queue folder without links."
 
     def queued_files(self) -> list[Path]:
@@ -2088,10 +2138,9 @@ class Sidecar:
         elif self._ended:
             self._clear_ended()
         self._write_records()
-        cap = self.state["cap"]
         self.waiting_room = False
         self.worktree_errors.clear()
-        if cap is not None and self.has_key() and self.started and not (self._unrecovered or self.paused or self.cap_reached):
+        if self.usable_keys() and self.started and not (self._unrecovered or self.paused or self.cap_reached):
             for f in self.queued_files():
                 try:
                     if not self._consider(f):
@@ -2128,23 +2177,17 @@ class Sidecar:
             return False  # jobs at once reached: nothing more starts this tick
         if self.lane_count(job.lane) >= self.cfg.lanes.get(job.lane, 1):
             return True
-        # Re-checked before every start: the cap minus what is spent and what the jobs already
-        # running have cost so far.
-        room = round(self.headroom() - self.state["unconfirmed"], 6)
-        if room < MIN_JOB_BUDGET:
-            # Less than the minimum left under the cap: nothing more starts. With jobs running
-            # that is a wait (they may end cheaper than the rest); with none it is the cap.
-            if self.running:
-                self.waiting_room = True
-            else:
-                self.cap_reached = True
-            return False
-        # A single key running out must not block jobs on the other key. The
-        # CLI accepts cents, so never round up a sub-cent remainder.
-        if self.budget_wait(job):
+        # Re-checked before every start: the key's cap minus what is spent and what the jobs already
+        # running have cost so far. One key running out never blocks jobs on the other.
+        room = self._room(job.provider)
+        slot = key_slot(job.provider)
+        busy = self.state["key_caps"][slot] is not None and any(key_slot(r.job.provider) == slot for r in self.running.values())
+        if room < _least_room(job.provider) and busy:
+            self.waiting_room = True
+        if self.budget_wait(job) or room < _least_room(job.provider) or self.worktree_block(job):
             return True
-        room = min(self._room(job.provider))
-        if room < 0.01 or self.worktree_block(job):
+        misfit = self._no_room.get(f.stem)
+        if job.provider == "openai" and misfit and misfit[1] >= room and misfit[0] == f.stat().st_mtime_ns:
             return True
         if job.provider in self.cfg.worktrees:
             if any(r.job.provider == job.provider for r in self.running.values()):
@@ -2157,6 +2200,38 @@ class Sidecar:
         # Claude receives the remaining room as a separate CLI safety stop.
         self._start(f, job, room)
         return True
+
+    def _requeue(self, run: Run) -> bool:
+        """Put a direct job back in the queue: its request did not fit under the cap and nothing was
+        sent. It starts again only with more room or when its file changed. An earlier report with
+        its id stays in history/."""
+        job_id, queued = run.job.id, self.dirs["queue"] / run.path.name
+        try:
+            if not all(self._own_folder(name) for name in ("running", "queue")):
+                return False
+            changed = run.path.stat().st_mtime_ns
+            # Neither way replaces a job file that was just written under the same name.
+            if os.name == "nt":
+                os.rename(run.path, queued)
+            else:
+                os.link(run.path, queued)
+                run.path.unlink()
+        except OSError:
+            return False  # reported as failed instead
+        self._no_room[job_id] = (changed, run.room)
+        try:
+            self._sidecar(job_id).unlink(missing_ok=True)
+        except OSError:
+            pass  # replaced by the next start
+        self.log(f"{job_id}: waiting, its request may cost more than is left under the OpenAI cap")
+        return True
+
+    def _misfit_reason(self, job_id: str) -> str:
+        if job_id not in self._no_room:
+            return ""
+        if any(key_slot(r.job.provider) == "codex" for r in self.running.values()):
+            return "Waiting for reserved API spend to settle."
+        return "This request may cost more than is left under the OpenAI cap. Raise the cap or start fresh in Settings. If you made its files smaller, save the cap again."
 
     def _reject(self, f: Path, why: str) -> None:
         text = f.read_text(encoding="utf-8", errors="replace")
@@ -2199,6 +2274,7 @@ class Sidecar:
         atomic_write(self._sidecar(job.id), json.dumps(data) + "\n")
 
     def _start(self, f: Path, job: Job, room: float) -> None:
+        self._no_room.pop(job.id, None)
         side = self._sidecar(job.id)
         brief = job.body
         if job.resume:
@@ -2412,6 +2488,7 @@ class Sidecar:
                 report = "Not done: " + report
             result.update(result=report, is_error=False)
         except responses.Failure as exc:
+            run.no_room = isinstance(exc, responses.NoRoom)
             result["result"] = str(exc)
         except TimeoutError:
             run.outcome = "timeout"
@@ -2536,6 +2613,8 @@ class Sidecar:
         for job_id, run in list(self.running.items()):
             if run.thread and not run.thread.is_alive():
                 del self.running[job_id]
+                if run.no_room and not run.killed and self._requeue(run):
+                    continue
                 if run.request and run.request.pending_usage:
                     self.state["unconfirmed"] += run.reserved
                 try:
@@ -2609,9 +2688,8 @@ class Sidecar:
             result = run.outcome if run.outcome in ("timeout", "killed", "error") else "fail"
         subtype = str((data or {}).get("subtype") or "")
         reason = RESULT_WORDS.get(result, result)
-        if result == "cap_lowered" and run.stopped_for_key_cap:
-            name = "OpenAI" if key_slot(job.provider) == "codex" else "Claude"
-            reason = f"Stopped at the {name} key spend cap"
+        if result == "cap_lowered":
+            reason = f"Stopped: the {KEY_NAMES[key_slot(job.provider)]} spend cap was reached"
         if result == "fail" and job.provider == "codex" and codex.CREDIT_RESTRICTION in text:
             reason = codex.CREDIT_GUIDANCE
         elif result == "fail" and subtype in SUBTYPE_WORDS:
@@ -2958,7 +3036,7 @@ class Sidecar:
     def status_word(self) -> str:
         if self.refused and all(self.provider_block(p) for p in PROVIDERS):
             return "bad key"
-        if self.state["cap"] is None or not self.has_key():
+        if not self.usable_keys():
             return "needs setup"
         if not self.started:
             return "ready"
@@ -3017,7 +3095,7 @@ class Sidecar:
             try:
                 j = parse_job(f.read_text(encoding="utf-8", errors="replace"), f.stem, self.cfg, self.default_provider)
                 queued.append({"id": f.stem, "title": self.redact(j.title), "provider": j.provider,
-                               "budget_wait": self.budget_wait(j),
+                               "budget_wait": self.budget_wait(j) or self._misfit_reason(f.stem),
                                "key_limited": providers[key_slot(j.provider)]["limited"],
                                "blocked": self.provider_block(j.provider), "worktree": str(self.worktree(j.provider)),
                                "worktree_block": self.redact(self.worktree_block(j)), "model": j.model,
@@ -3028,19 +3106,19 @@ class Sidecar:
         reports = self._report_files(active)
         jobs = self.jobs(reports)
         done = sum(1 for r in reports if r[3])
-        cap = self.state["cap"]
         return {
             "status": self.status_word(),
             "blocked": self.blocked_reason(),
             "key_saved": self.has_key(),
+            "usable": bool(self.usable_keys()),
             "default_provider": self.default_provider,
             "worktrees": {p: str(folder) for p, folder in self.cfg.worktrees.items()},
             "providers": providers,
-            "cap": cap,
+            "cap": self.total_cap,
             "parallel": self.state["parallel"],
             "spent": round(self.spent, 6),
             "live": round(live_total, 6),
-            "headroom": round(float(cap) - self.spent - live_total, 6) if cap is not None else None,
+            "headroom": round(sum(max(0.0, (p["remaining"] or 0.0) - p["reserved"]) for p in providers.values()), 6),
             "reserved": round(self.reserved(), 6),
             "unconfirmed": round(self.state["unconfirmed"], 6),
             "count_since": self.state["count_since"],
@@ -3146,7 +3224,7 @@ def dry_run(claude_cmd: list[str] | None) -> int:
     cmd = claude_cmd or [sys.executable, str(HERE / "fake_claude.py")]
     with tempfile.TemporaryDirectory(prefix="sidecar-dry-") as tmp:
         project = Path(tmp)
-        w = Sidecar(root=project / STATE_DIR_NAME, repo=project, claude_cmd=cmd, api_key="sk-ant-dry-run-not-a-key", cap=50, cfg=Config())
+        w = Sidecar(root=project / STATE_DIR_NAME, repo=project, claude_cmd=cmd, api_key="sk-ant-dry-run-not-a-key", caps={"claude": 50}, cfg=Config())
         samples = [
             ("dry-1", "Sample job", "FAKE cost=0.12 sleep=1\nSample brief."),
             ("dry-2", "Second sample job", "FAKE cost=0.30 sleep=1\nSample brief."),

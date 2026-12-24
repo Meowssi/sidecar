@@ -20,7 +20,7 @@
 
 - Assign independent jobs to different runners in the same project.
 - See progress, reports and token costs together. Continue a conversation or retry from scratch.
-- Set a project spend cap and optional limits for each key. Codex reports at the end of a turn, so a turn can exceed either limit.
+- Set a spend cap for each key. Codex reports at the end of a turn, so a turn can exceed its cap.
 
 ## Quick start
 
@@ -51,8 +51,8 @@ beside **Start** before copying setup or running jobs.
 1. Open **Settings**, choose the default runner and save the corresponding
    key. OpenAI API and Codex CLI use the same OpenAI key. Keys are saved in
    the system keyring and shared across projects on this account.
-2. Under **Spend limits**, save a project total in dollars and optional limits
-   for each key. The dashboard shows the remaining project balance.
+2. Under **Spend caps**, save a cap in dollars for each key you use. The
+   dashboard adds them up and shows what is left.
 3. Click **Get set up** and check that the copied project path matches your
    active coding session. Paste the message there. The session can decide
    what to delegate, which jobs to run in parallel and when to use defaults.
@@ -65,7 +65,7 @@ beside **Start** before copying setup or running jobs.
 **Change project** beside **Start** switches folders on the same port.
 If jobs are running, click **Pause** and let them finish first. Waiting
 jobs, reports, project rules and spend caps stay with their original
-folder. Check the new project's cap, copy **Get set up** into the matching
+folder. Check the new project's caps, copy **Get set up** into the matching
 coding session and click **Start** when ready. Other tabs must reload.
 
 Launching Sidecar again on the same port opens the current dashboard and
@@ -75,27 +75,33 @@ Pasting setup into a chat cannot switch the dashboard's project.
 
 ### Spend caps
 
-All runners share the project cap. With a $20 project total and $5 OpenAI
-limit, spending $2 on Codex leaves $3 for Codex and direct API jobs combined.
-The remaining project budget is $18. Usage is valued at list prices, regardless
-of credits. Sidecar does not query an account balance.
-Jobs need at least $1 left in the project and $0.01 left under any key cap to
-start. When a key hits its cap, Sidecar stops jobs using that key and
-holds its queued jobs. Raise or remove the cap in **Settings** to resume
-scheduling. Jobs keep their assigned runner.
+Each key has its own cap. The total on the page is both caps added up, so
+$200 for Anthropic and $200 for OpenAI shows $400. Money left on one key is
+never used for the other. Usage is valued at list prices, regardless of
+credits. Sidecar does not query an account balance.
+A key needs a cap before its jobs can start, with at least $1 left for a CLI
+job or $0.01 for a direct API job. When a key hits its cap, Sidecar stops
+jobs using that key and holds its queued jobs. Raise the cap or start fresh
+to resume. Jobs keep their assigned runner.
 
 Each project tracks its own usage for the Anthropic and OpenAI key slots.
-Replacing a key or changing a cap keeps the count. To start fresh, check
-**Reset all counts on next Save total** when saving the project cap. This
-keeps the individual limits and the usage history.
+Replacing a key or changing a cap keeps the count. **Start fresh** in
+Settings and under **All jobs** sets every count to $0 and moves finished jobs
+from the list to `.sidecar/history/`. Caps, queued jobs, the ledger and the
+usage history stay. Moved jobs can no longer be continued or retried. Finish
+or stop running jobs first.
+
+Projects from versions with a separate project total keep their key caps,
+each at most that total. Without key caps, the total becomes the cap of the
+default runner's key.
 
 Direct requests reserve room for input and maximum output before sending.
 If a sent request loses its usage report, its reservation remains across
 restarts. Settings shows this separately from measured costs. Check billing
-before resetting all counts to start a new spend window. Codex reports only
+before you start fresh. Codex reports only
 at turn end, so it takes an exclusive turn on the OpenAI key. Claude can
-run alongside OpenAI. Capped Claude jobs take turns on the Anthropic key.
-Concurrent CLI costs can exceed the shared cap before usage arrives.
+run alongside OpenAI, and several Claude jobs can share the Anthropic cap.
+Concurrent CLI costs can pass a cap by a step before usage arrives.
 
 ### Direct OpenAI API
 
@@ -130,12 +136,15 @@ Assign different files, serialize overlapping jobs in a one-slot lane, or
 | Provider | Models | Effort |
 | --- | --- | --- |
 | `claude` | `sonnet` (default), `opus`, `haiku`, `fable` | low, medium, high, xhigh, max |
-| `openai` | `gpt-5.4-mini` (default), `gpt-5.4` | low, medium, high, xhigh |
-| `codex` | `gpt-5.4-mini` (default), `gpt-5.3-codex` | low, medium, high, xhigh |
+| `openai` | `gpt-6.2-sol` (default), `gpt-6.3-astra`, `gpt-6.1-terra`, `gpt-6-luna`, `gpt-5.4`, `gpt-5.4-mini` | low, medium, high, xhigh |
+| `codex` | `gpt-6.2-sol` (default), `gpt-6.3-astra`, `gpt-6.1-terra`, `gpt-6-luna`, `gpt-5.4-mini`, `gpt-5.3-codex` | low, medium, high, xhigh |
 
 All default to medium effort. Jobs without a provider or model follow
-Settings at dispatch. Model-only `gpt-5.4-mini` jobs retain their Codex
-routing. Use `provider: openai` to select the direct route explicitly.
+Settings at dispatch. A job that names only an OpenAI model runs in Codex
+CLI, except `gpt-5.4`, which only the direct API offers. Use `provider: openai` to select the direct route explicitly.
+Claude names follow the newest version your Claude Code knows, so update
+Claude Code to get new ones. OpenAI models are a fixed list, added with their
+prices in a Sidecar update. OpenAI shuts down `gpt-5.3-codex` on April 1, 2027.
 Older jobs using `claude-sonnet-5-5` route to Claude's
 `sonnet` alias. This does not pin a model version. Select a
 finished CLI job and send a follow-up with **Continue** to reuse its session.
@@ -223,7 +232,7 @@ Agents working on the code itself should read [AGENTS.md](AGENTS.md) first.
   Reports land in `.sidecar/done/` or `.sidecar/failed/`. Jobs never commit or push: changes
   stay in the job's working tree for you to review.
 - **Jobs at once.** Settings has a "Jobs at once" number (1 to 10, default 3). It caps how
-  many jobs run together. Each new start checks the room left under the cap first.
+  many jobs run together. Each new start checks the room left under its key's cap first.
 - **Pause.** Running jobs finish; no new ones start. The button then reads **Resume**.
 - **Activity.** The row at the bottom shows the latest event. Click it for the last 30.
 - **Cost.** Counted from each job's tokens (input, output, cache reads and writes) times the
