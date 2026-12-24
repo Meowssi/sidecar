@@ -1614,6 +1614,37 @@ def test_start_fresh_resets_counts_and_keeps_everything_else(tmp_path, monkeypat
     assert len(core.read_ledger(w.ledger)) == rows and len(list(w.dirs["history"].iterdir())) == 3
 
 
+def test_start_fresh_refuses_linked_folders_and_held_files(tmp_path):
+    from test_page import link_folder
+
+    w = make(tmp_path)
+    drop(w, "j", job_text())
+    run_until_idle(w)
+    spent = w.spent
+    w._ended["j"] = ("r", w.dirs["running"])  # a folder cannot be unlinked, like a held file
+    with pytest.raises(ValueError, match="holds"):
+        w.start_fresh()
+    w._ended.clear()
+    outside = tmp_path / "notes"
+    outside.mkdir()
+    (outside / "mine.md").write_text("x")
+    w.dirs["failed"].rmdir()
+    link_folder(w.dirs["failed"], outside)
+    with pytest.raises(ValueError, match="without links"):
+        w.start_fresh()
+    assert (outside / "mine.md").exists() and w.spent == spent and w.report_path("j")
+
+
+def test_a_key_and_its_cap_must_match_before_start(tmp_path):
+    w = make(tmp_path, caps={"codex": 5})
+    assert w.status_word() == "needs setup" and not w.page_state()["usable"]
+    assert "no spend cap" in w.blocked_reason()
+    w.set_key_cap("claude", 10)
+    w.set_key_cap("codex", None)
+    w.state["unconfirmed"] = 5.0
+    assert w.page_state()["usable"] and w.page_state()["headroom"] == 10
+
+
 def test_start_fresh_waits_for_running_jobs(tmp_path):
     w = make(tmp_path)
     drop(w, "j", job_text(body="FAKE sleep=20"))
@@ -1636,6 +1667,8 @@ def test_openai_cache_writes_are_priced():
     twice = {k: 2 * v for k, v in usage.items()}
     assert cost("gpt-6.2-sol", {**twice, "cache_write_input_tokens": 200_000}, ev["codex_totals"])[1] == got
     assert cost("gpt-6.2-sol", usage)[1][0] == pytest.approx(0.4 * 0.1 + 0.6 * 2.5)  # not reported: the dearer rate
+    first = cost("gpt-6.2-sol", usage)[0]["codex_totals"]  # then reported: valid, and never under the bill
+    assert cost("gpt-6.2-sol", {**twice, "cache_write_input_tokens": 100_000}, first)[1][0] == pytest.approx(0.4 * 0.1 + 0.6 * 2.5)
     assert cost("gpt-5.4-mini", usage)[1][0] == pytest.approx(0.4 * 0.075 + 0.6 * 0.75)
     old = {"input": 600_000, "cache": 400_000, "output": 0}  # saved by an earlier version
     assert cost("gpt-5.4-mini", twice, old)[1][0] == pytest.approx(0.4 * 0.075 + 0.6 * 0.75)

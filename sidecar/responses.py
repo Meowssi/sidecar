@@ -30,6 +30,10 @@ class Failure(ValueError):
     """Safe, fixed diagnostic. Do not expose server bodies, local data or request headers."""
 
 
+class NoRoom(Failure):
+    """The request does not fit under what is left of the cap."""
+
+
 def _locked(name, patterns):
     for rule in patterns:
         rule = rule.replace("\\", "/").casefold()
@@ -137,7 +141,7 @@ def payload(job, files, rules, rates, room, redact):
     input_rate = max(rates[0], rates[3])  # input that is written to the cache costs more
     limit = min(MAX_OUTPUT, math.floor((room * 1_000_000 - input_rate * bound) / rates[1]))
     if limit < 256:
-        raise Failure("Insufficient spend room for these inputs. Reduce the scope or review the caps.")
+        raise NoRoom("Insufficient spend room for these inputs. Reduce the scope or review the caps.")
     body["max_output_tokens"] = limit
     return body, math.ceil(input_rate * bound + rates[1] * limit) / 1_000_000
 
@@ -187,7 +191,7 @@ def usage(data, model):
         raise Failure("OpenAI returned invalid usage.")
     details = u.get("input_tokens_details") or {}
     cached = details.get("cached_tokens", 0) if isinstance(details, dict) else None
-    wrote = details.get("cache_write_tokens") or 0 if isinstance(details, dict) else None
+    wrote = details.get("cache_write_tokens", 0) if isinstance(details, dict) else None
     inp, out = u.get("input_tokens"), u.get("output_tokens")
     if not all(type(n) is int and 0 <= n < 10_000_000 for n in (inp, cached, wrote, out)) or not inp or cached + wrote > inp:
         raise Failure("OpenAI returned no valid usage. Check billing before retrying.")

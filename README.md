@@ -141,7 +141,7 @@ Assign different files, serialize overlapping jobs in a one-slot lane, or
 
 All default to medium effort. Jobs without a provider or model follow
 Settings at dispatch. A job that names only an OpenAI model runs in Codex
-CLI. Use `provider: openai` to select the direct route explicitly.
+CLI, except `gpt-5.4`, which only the direct API offers. Use `provider: openai` to select the direct route explicitly.
 Claude names follow the newest version your Claude Code knows, so update
 Claude Code to get new ones. OpenAI models are a fixed list, added with their
 prices in a Sidecar update. OpenAI shuts down `gpt-5.3-codex` on April 1, 2027.

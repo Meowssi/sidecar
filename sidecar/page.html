@@ -4957,7 +4957,7 @@ function render() {
 
   const live = (s.spent || 0) + (s.live || 0);
   $("spent").textContent = money(live);
-  const left = Math.max(0, s.headroom - s.reserved);
+  const left = s.headroom;
   const since = s.count_since ? " since " + new Date(s.count_since).toLocaleDateString([], { month: "short", day: "numeric" }) : "";
   $("capword").textContent = s.cap == null ? "project spend" : "of " + money(s.cap) + since;
   $("budgetSummary").textContent = s.cap == null ? "Set spend caps" : balance(left) + " left \u00b7 Caps";
@@ -4980,14 +4980,14 @@ function render() {
   lastAlert = s.alert || "";
 
   // First run stays until the key and cap are set and the setup message was copied once.
-  $("setup").hidden = s.key_saved && s.cap != null && wasCopied() && !$("setupNote").textContent;
+  $("setup").hidden = s.usable && wasCopied() && !$("setupNote").textContent;
   renderKeys(s);
   syncInputs();
 
   // Paused: running jobs finish, no new ones start. The button flips to Resume (the start action).
   const paused = !!(s.started && s.paused);
   $("btnSetup").disabled = $("btnSetup2").disabled = !s.setup_prompt;
-  $("btnStart").disabled = !s.setup_prompt || s.cap == null || !s.key_saved || s.started;
+  $("btnStart").disabled = !s.setup_prompt || !s.usable || s.started;
   $("btnPause").disabled = !s.started || (paused && !s.setup_prompt);
   $("btnPause").dataset.mode = paused ? "resume" : "pause";
   $("pauseWord").textContent = paused ? "Resume" : "Pause";

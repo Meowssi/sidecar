@@ -73,20 +73,24 @@ def event(ev: dict, model: str, last_text: str, previous: dict) -> dict | None:
         usage = ev.get("usage")
         usage = usage if isinstance(usage, dict) else {}
         inp, cached, out = (usage.get("input_tokens"), usage.get("cached_input_tokens", 0), usage.get("output_tokens"))
-        # Newer models bill cache writes above plain input. If the count is missing, assume that all
-        # uncached input was written, so the cost is never under the bill.
         wrote = usage.get("cache_write_input_tokens")
-        if wrote is None:
-            wrote = 0 if model.startswith("gpt-5.") or type(inp) is not int or type(cached) is not int else max(0, inp - cached)
-        if not all(type(v) is int and v >= 0 for v in (inp, cached, out, wrote)) or cached + wrote > inp or not (inp or out):
+        if (not all(type(v) is int and v >= 0 for v in (inp, cached, out, wrote or 0))
+                or cached + (wrote or 0) > inp or not (inp or out)):
             return {"type": "result", "is_error": True, "result": "Codex returned no valid token usage."}
         # exec resume reports cumulative thread totals (CLI 0.177.4).
         # Cache reads and writes are included in input. Reasoning is included in output.
-        totals = {"input": inp - cached, "cache": cached, "output": out, "write": wrote}
+        totals = {"input": inp - cached, "cache": cached, "output": out}
         delta = {k: n - previous.get(k, 0) for k, n in totals.items()}
         if min(delta.values()) < 0:
             return {"type": "result", "is_error": True, "result": "Codex session usage decreased unexpectedly."}
-        write = min(delta["write"], delta["input"])
+        # Newer models bill cache writes above plain input. If this turn's count cannot be told,
+        # assume that all its uncached input was written, so the cost is never under the bill.
+        write = delta["input"]
+        if wrote is not None and (not previous or previous.get("write") is not None):
+            write = min(max(0, wrote - previous.get("write", 0)), write)
+        elif model.startswith("gpt-5."):
+            write = 0
+        totals["write"] = wrote
         return {"type": "result", "is_error": not last_text, "result": last_text or "Codex returned no report.",
                 "codex_totals": totals,
                 "modelUsage": {model: {"inputTokens": delta["input"] - write, "cacheReadInputTokens": delta["cache"],

@@ -293,7 +293,7 @@ class App:
             if name == "start":  # also resumes after Pause
                 if error := w.queue_error():
                     raise ValueError(error)
-                if w.total_cap is None or not w.has_key():
+                if not w.usable_keys():
                     raise ValueError(w.blocked_reason())
                 w.started = True
                 w.paused = False

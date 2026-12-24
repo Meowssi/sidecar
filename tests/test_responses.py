@@ -338,9 +338,35 @@ def test_cache_writes_are_counted_and_reserved():
     st = core.StreamState()
     st.feed({"type": "result", "modelUsage": responses.usage({"usage": u}, "gpt-6.2-sol")}, 0.0)
     assert st.job_cost()[0] == pytest.approx((100 * 2 + 400 * .1 + 500 * 2.5) / 1e6)
-    u["input_tokens_details"]["cache_write_tokens"] = 700
-    with pytest.raises(responses.Failure):
-        responses.usage({"usage": u}, "gpt-6.2-sol")
+    for bad in (700, False, [], "", None):
+        u["input_tokens_details"]["cache_write_tokens"] = bad
+        with pytest.raises(responses.Failure):
+            responses.usage({"usage": u}, "gpt-6.2-sol")
     body, bound = responses.payload(core.parse_job(job("model: gpt-6.2-sol")), {}, "", core.PRICES["gpt-6.2-sol"], 5, lambda t: t)
     size = len(json.dumps({k: v for k, v in body.items() if k != "max_output_tokens"}, ensure_ascii=False).encode())
     assert bound >= (size * 2.5 + body["max_output_tokens"] * 10) / 1e6
+
+
+def test_a_direct_job_waits_while_a_reservation_leaves_too_little(tmp_path, monkeypatch):
+    w = make(tmp_path, openai_key=OPENAI, cfg=core.Config(lanes={"main": 4}))
+    release, sent = threading.Event(), threading.Event()
+
+    def send(self, *args):
+        sent.set()
+        release.wait(5)
+        return response()
+
+    monkeypatch.setattr(responses.Request, "send", send)
+    w.set_key_cap("openai", .71)
+    drop(w, "a", job("model: gpt-6.3-astra"))
+    w.tick()
+    try:
+        assert sent.wait(3)
+        assert .01 < w._room("openai") < .05
+        drop(w, "b", job("model: gpt-6.3-astra"))
+        w.tick()
+        assert set(w.running) == {"a"} and "reserved" in w.page_state()["queued"][0]["budget_wait"]
+    finally:
+        release.set()
+    run_until_idle(w)
+    assert w.job_info("b")["meta"]["result"] == "pass"

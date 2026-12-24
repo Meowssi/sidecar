@@ -36,6 +36,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import quote
 
 from . import codex, responses
@@ -356,7 +357,7 @@ def readme_for_claude(cfg: Config | None = None) -> str:
         "For independent work, you can run jobs in parallel using `provider: claude` on one and `provider: codex` on another. "
         "Keep edits separate when jobs share a checkout. "
         "Omit provider and model for the Settings default. A model alone selects its runner, "
-        "and an OpenAI model alone runs in Codex CLI. "
+        "and an OpenAI model alone runs in Codex CLI (gpt-5.4 alone: direct API). "
         f"Claude models: {', '.join(MODELS)} (default {cfg.default_model}, effort {cfg.default_effort}). "
         f"Codex models: {', '.join(codex.MODELS)} (default {cfg.codex_model}, effort {cfg.codex_effort}). "
         f"Direct OpenAI API: use `provider: openai` with {', '.join(responses.MODELS)} "
@@ -1497,6 +1498,7 @@ class Sidecar:
         self._ended: dict[str, tuple] = {}  # job id -> run id and its running/ files, kept until its charge is saved
         self._replays: dict[str, StreamState] = {}  # logs already read for jobs still to be recovered
         self._unwritten: dict[str, tuple] = {}  # job id -> its report's path and text, while that write fails
+        self._no_room: dict[str, str] = {}  # queued job id -> why its request does not fit yet; clears each tick
         self._told: set[str] = set()  # recovery problems already logged
         self._unsaved = False  # a charge is counted here but not in state.json yet
         self.state = self._load_state()
@@ -1636,6 +1638,10 @@ class Sidecar:
         caps = [c for c in self.state["key_caps"].values() if c is not None]
         return round(sum(caps), 2) if caps else None
 
+    def usable_keys(self) -> list[str]:
+        """The keys that jobs can run on: saved, and with a cap."""
+        return [p for p in PROVIDERS if self.state["key_caps"][p] is not None and self.key_for(p)]
+
     def _begin_count(self) -> None:
         if not self.state["count_since"]:
             self.state["count_since"] = datetime.now().isoformat(timespec="microseconds")
@@ -1658,8 +1664,14 @@ class Sidecar:
     def start_fresh(self) -> str:
         """Count spend from $0 again and move finished jobs out of the list. Caps, queued jobs, the
         ledger and every report are kept."""
-        if self.running or self._unrecovered or self._unwritten or self._unsaved:
+        if self.running:
             raise ValueError("Wait for running jobs to finish, or stop them, then start fresh.")
+        self._clear_ended()
+        if self._unrecovered or self._unwritten or self._unsaved or self._ended:
+            # Its files would bring the job back into the list after a restart.
+            raise ValueError("Another program holds a finished job's files. Close it, then start fresh.")
+        if not all(self._own_folder(name) for name in ("done", "failed", "history")):
+            raise ValueError("Restore this project's .sidecar folders without links, then start fresh.")
         with self._lock:
             before = dict(self.state)
             self.state.update(count_since=datetime.now().isoformat(timespec="microseconds"), spent=0.0,
@@ -2026,7 +2038,7 @@ class Sidecar:
                     run.stopped_for_cap = run.killed = True
                     victims.append(run)
             busy = {key_slot(r.job.provider) for r in self.running.values() if not r.killed}
-            usable = [p for p in PROVIDERS if self.state["key_caps"][p] is not None and self.key_for(p)]
+            usable = self.usable_keys()
             # The OpenAI key can still send a small direct request when too little is left for a CLI job.
             least = {"claude": MIN_JOB_BUDGET, "codex": MIN_DIRECT_BUDGET}
             self.cap_reached = bool(usable) and all(p not in busy and self._room(p) < least[p] for p in usable)
@@ -2040,6 +2052,8 @@ class Sidecar:
             return "No spend cap yet. Type one to start."
         if not self.has_key():
             return "No API key saved."
+        if not self.usable_keys():
+            return "The key you saved has no spend cap. Set one in Settings."
         if not self.started:
             return "Waiting for you to click Start."
         if all(self.provider_block(p) for p in PROVIDERS):
@@ -2061,14 +2075,17 @@ class Sidecar:
                 "Another program holds its files.")
 
     # ---- queue
-    def queue_error(self) -> str:
-        """A link or junction may replace a project's queue while the dashboard is open."""
-        queue = self.dirs["queue"]
+    def _own_folder(self, name: str) -> bool:
+        """A link or junction may replace one of a project's folders while the dashboard is open."""
+        folder = self.dirs[name]
         try:
-            if queue.is_dir() and queue.resolve(strict=True) == queue.absolute():
-                return ""
+            return folder.is_dir() and folder.resolve(strict=True) == folder.absolute()
         except (OSError, RuntimeError):
-            pass
+            return False
+
+    def queue_error(self) -> str:
+        if self._own_folder("queue"):
+            return ""
         return "Queue unavailable. Restore this project's queue folder without links."
 
     def queued_files(self) -> list[Path]:
@@ -2112,8 +2129,9 @@ class Sidecar:
             self._clear_ended()
         self._write_records()
         self.waiting_room = False
+        self._no_room.clear()
         self.worktree_errors.clear()
-        if self.total_cap is not None and self.has_key() and self.started and not (self._unrecovered or self.paused or self.cap_reached):
+        if self.usable_keys() and self.started and not (self._unrecovered or self.paused or self.cap_reached):
             for f in self.queued_files():
                 try:
                     if not self._consider(f):
@@ -2157,6 +2175,9 @@ class Sidecar:
             self.waiting_room = True
         if self.budget_wait(job) or room < _least_room(job.provider) or self.worktree_block(job):
             return True
+        if job.provider == "openai" and room < MIN_JOB_BUDGET and self._too_small(job, room):
+            self._no_room[f.stem] = "Waiting for reserved API spend to settle."
+            return True
         if job.provider in self.cfg.worktrees:
             if any(r.job.provider == job.provider for r in self.running.values()):
                 return True  # one writer per explicitly assigned checkout
@@ -2168,6 +2189,19 @@ class Sidecar:
         # Claude receives the remaining room as a separate CLI safety stop.
         self._start(f, job, room)
         return True
+
+    def _too_small(self, job: Job, room: float) -> bool:
+        """The room left beside running OpenAI jobs cannot hold this request. It can once they settle."""
+        if not any(key_slot(r.job.provider) == "codex" for r in self.running.values()):
+            return False
+        try:
+            files = responses.read_files(SimpleNamespace(job=job, cwd=self.worktree(job.provider)), self.cfg.locked_paths, self.redact)
+            responses.payload(job, files, JOB_RULES + "\n" + self.cfg.rules, PRICES[job.model], room, self.redact)
+        except responses.NoRoom:
+            return True
+        except (OSError, ValueError):
+            pass  # the run reports what is wrong
+        return False
 
     def _reject(self, f: Path, why: str) -> None:
         text = f.read_text(encoding="utf-8", errors="replace")
@@ -2968,7 +3002,7 @@ class Sidecar:
     def status_word(self) -> str:
         if self.refused and all(self.provider_block(p) for p in PROVIDERS):
             return "bad key"
-        if self.total_cap is None or not self.has_key():
+        if not self.usable_keys():
             return "needs setup"
         if not self.started:
             return "ready"
@@ -3027,7 +3061,7 @@ class Sidecar:
             try:
                 j = parse_job(f.read_text(encoding="utf-8", errors="replace"), f.stem, self.cfg, self.default_provider)
                 queued.append({"id": f.stem, "title": self.redact(j.title), "provider": j.provider,
-                               "budget_wait": self.budget_wait(j),
+                               "budget_wait": self.budget_wait(j) or self._no_room.get(f.stem, ""),
                                "key_limited": providers[key_slot(j.provider)]["limited"],
                                "blocked": self.provider_block(j.provider), "worktree": str(self.worktree(j.provider)),
                                "worktree_block": self.redact(self.worktree_block(j)), "model": j.model,
@@ -3042,6 +3076,7 @@ class Sidecar:
             "status": self.status_word(),
             "blocked": self.blocked_reason(),
             "key_saved": self.has_key(),
+            "usable": bool(self.usable_keys()),
             "default_provider": self.default_provider,
             "worktrees": {p: str(folder) for p, folder in self.cfg.worktrees.items()},
             "providers": providers,
@@ -3049,7 +3084,7 @@ class Sidecar:
             "parallel": self.state["parallel"],
             "spent": round(self.spent, 6),
             "live": round(live_total, 6),
-            "headroom": round(sum(max(0.0, p["remaining"] or 0.0) for p in providers.values()), 6),
+            "headroom": round(sum(max(0.0, (p["remaining"] or 0.0) - p["reserved"]) for p in providers.values()), 6),
             "reserved": round(self.reserved(), 6),
             "unconfirmed": round(self.state["unconfirmed"], 6),
             "count_since": self.state["count_since"],
