@@ -47,7 +47,7 @@
     }
 
     apply();
-    return { system, apply, choose, toggle };
+    return { system, names, apply, choose, toggle };
   })();
 </script>
 <style>
@@ -1534,7 +1534,6 @@ header {
   min-width: 8rem;
   color: var(--secondary);
   font-size: var(--small);
-  white-space: nowrap;
 }
 
 .spend strong {
@@ -1574,8 +1573,8 @@ header {
   border-left: 1px solid var(--line);
   padding-left: var(--s5);
 }
-.project-choice .heading { justify-content: flex-start; gap: var(--s3); }
-.project-choice .small-btn { color: var(--accent); }
+.project-choice .heading { justify-content: flex-start; flex-wrap: wrap; gap: 0 var(--s3); }
+.project-choice .small-btn { color: var(--accent); margin-left: calc(-1 * var(--s3)); }
 #activeFolder, #currentFolder, #launchFolder {
   display: block;
   overflow-wrap: anywhere;
@@ -4629,78 +4628,13 @@ dialog .actions {
         <h4 id="themeLabel">Theme</h4>
         <span id="themeName">Apple</span>
       </div>
-      <div class="theme-picker" role="group" aria-labelledby="themeLabel">
-        <button type="button" class="swatch" data-pick="apple"
-                title="Apple" aria-label="Apple" aria-pressed="true">
+      <div class="theme-picker" id="themes" role="group" aria-labelledby="themeLabel"></div>
+      <template id="swatch">
+        <button type="button" class="swatch">
           <span class="swatch-preview" aria-hidden="true"></span>
-          <span class="tick" aria-hidden="true">
-            <svg><use href="#check"/></svg>
-          </span>
+          <span class="tick" aria-hidden="true"><svg><use href="#check"/></svg></span>
         </button>
-        <button type="button" class="swatch" data-pick="paper"
-                title="Paper" aria-label="Paper" aria-pressed="false">
-          <span class="swatch-preview" aria-hidden="true"></span>
-          <span class="tick" aria-hidden="true">
-            <svg><use href="#check"/></svg>
-          </span>
-        </button>
-        <button type="button" class="swatch" data-pick="terminal"
-                title="Terminal" aria-label="Terminal" aria-pressed="false">
-          <span class="swatch-preview" aria-hidden="true"></span>
-          <span class="tick" aria-hidden="true">
-            <svg><use href="#check"/></svg>
-          </span>
-        </button>
-        <button type="button" class="swatch" data-pick="graphite"
-                title="Graphite" aria-label="Graphite" aria-pressed="false">
-          <span class="swatch-preview" aria-hidden="true"></span>
-          <span class="tick" aria-hidden="true">
-            <svg><use href="#check"/></svg>
-          </span>
-        </button>
-        <button type="button" class="swatch" data-pick="pop"
-                title="Pop" aria-label="Pop" aria-pressed="false">
-          <span class="swatch-preview" aria-hidden="true"></span>
-          <span class="tick" aria-hidden="true">
-            <svg><use href="#check"/></svg>
-          </span>
-        </button>
-        <button type="button" class="swatch" data-pick="nord"
-                title="Nord" aria-label="Nord" aria-pressed="false">
-          <span class="swatch-preview" aria-hidden="true"></span>
-          <span class="tick" aria-hidden="true">
-            <svg><use href="#check"/></svg>
-          </span>
-        </button>
-        <button type="button" class="swatch" data-pick="sunset"
-                title="Sunset" aria-label="Sunset" aria-pressed="false">
-          <span class="swatch-preview" aria-hidden="true"></span>
-          <span class="tick" aria-hidden="true">
-            <svg><use href="#check"/></svg>
-          </span>
-        </button>
-        <button type="button" class="swatch" data-pick="forest"
-                title="Forest" aria-label="Forest" aria-pressed="false">
-          <span class="swatch-preview" aria-hidden="true"></span>
-          <span class="tick" aria-hidden="true">
-            <svg><use href="#check"/></svg>
-          </span>
-        </button>
-        <button type="button" class="swatch" data-pick="synthwave"
-                title="Synthwave" aria-label="Synthwave" aria-pressed="false">
-          <span class="swatch-preview" aria-hidden="true"></span>
-          <span class="tick" aria-hidden="true">
-            <svg><use href="#check"/></svg>
-          </span>
-        </button>
-        <button type="button" class="swatch" data-pick="mono-ink"
-                title="Mono Ink" aria-label="Mono Ink" aria-pressed="false">
-          <span class="swatch-preview" aria-hidden="true"></span>
-          <span class="tick" aria-hidden="true">
-            <svg><use href="#check"/></svg>
-          </span>
-        </button>
-      </div>
+      </template>
     </div>
 
     <p class="message" id="sheetMessage" role="status" aria-live="polite"></p>
@@ -4749,7 +4683,8 @@ dialog .actions {
 "use strict";
 const TOKEN = "__SIDECAR_TOKEN__";
 const $ = (id) => document.getElementById(id);
-let S = null, selected = null, detailKey = "";
+// S: the last state from the server, shown: the same as text, stopped: Quit was clicked.
+let S = null, shown = "", stopped = false, selected = null, detailKey = "";
 // The All jobs view: totals for every job counted since the spend count began.
 let allView = false, U = null, uKey = "";
 
@@ -4848,7 +4783,14 @@ $("dlgConfirm").addEventListener("close", () => cfEnd(false));
 
 /* Theme */
 
-const swatches = document.querySelectorAll(".theme-picker [data-pick]");
+const swatches = appearance.names.map((name) => {
+  const button = $("swatch").content.firstElementChild.cloneNode(true);
+  button.dataset.pick = name;
+  button.title = name.split("-").map(upper1).join(" ");
+  button.setAttribute("aria-label", button.title);
+  $("themes").appendChild(button);
+  return button;
+});
 
 function applyTheme() {
   appearance.apply();
@@ -4958,8 +4900,10 @@ const STATE_WORD = {
   running: "Running",
   paused: "Waiting",
   "needs setup": "Waiting",
-  "bad key": "Failed",
-  stopping: "Waiting"
+  "waiting for room": "Waiting",
+  "cap reached": "Failed",
+  "queue unavailable": "Failed",
+  "bad key": "Failed"
 };
 
 let lastAlert = "";
@@ -4976,7 +4920,6 @@ const keyForms = [
 function renderKeys(s) {
   const key = s.providers[s.default_provider === "claude" ? "claude" : "codex"];
   $("setupRunner").textContent = runner(s.default_provider) + (key.saved ? " / Key saved" : " / Add key");
-  if (document.activeElement !== $("defaultProvider")) $("defaultProvider").value = s.default_provider;
   for (const [provider, , input, button, forget, state] of keyForms) {
     const info = s.providers[provider];
     $(input).placeholder = info.saved ? KEY_DOTS : "Paste a key";
@@ -4995,6 +4938,13 @@ function renderKeys(s) {
   }
 }
 
+// Boxes show the saved value again once the user leaves them.
+function syncInputs() {
+  if (document.activeElement !== $("defaultProvider")) $("defaultProvider").value = S.default_provider;
+  if (document.activeElement !== $("parIn")) $("parIn").value = String(S.parallel);
+  fillCap("capIn2", S.cap);
+}
+
 const KEY_DOTS = "\u2022".repeat(12);
 
 // The cap box shows the saved cap unless the user is typing a new one.
@@ -5009,12 +4959,14 @@ for (const id of ["capIn2", "claudeCap", "codexCap"]) {
 }
 
 function render() {
+  if (stopped) return;
   const s = S;
   const st = $("status");
 
   const idle = s.status === "running" && !s.workers.length && !s.queued.length;
   st.textContent = idle ? "Waiting for jobs" : upper1(s.status);
   st.dataset.state = STATE_WORD[s.status] || "";
+  st.title = s.blocked;
 
   const live = (s.spent || 0) + (s.live || 0);
   $("spent").textContent = money(live);
@@ -5042,7 +4994,7 @@ function render() {
   // First run stays until the key and cap are set and the setup message was copied once.
   $("setup").hidden = s.key_saved && s.cap != null && wasCopied() && !$("setupNote").textContent;
   renderKeys(s);
-  fillCap("capIn2", s.cap);
+  syncInputs();
 
   // Paused: running jobs finish, no new ones start. The button flips to Resume (the start action).
   const paused = !!(s.started && s.paused);
@@ -5058,11 +5010,8 @@ function render() {
   $("worktreePaths").hidden = !paths.length;
   if (paths.length) facts("worktreePaths", paths.map(([p, path]) => [runner(p) + " worktree", path]));
 
-  if (document.activeElement !== $("parIn") && s.parallel != null) {
-    $("parIn").value = String(s.parallel);
-  }
-
   const list = $("list");
+  const focused = list.contains(document.activeElement) ? document.activeElement.dataset.id : null;
   list.textContent = "";
   const rows = [];
 
@@ -5098,10 +5047,11 @@ function render() {
     });
   }
 
+  const t = allTotals();
   if (rows.length) {
-    const t = allTotals();
     const b = el("button", null, "job all");
     b.id = "btnAll";
+    b.dataset.id = "";
     b.setAttribute("aria-pressed", String(allView));
     b.appendChild(el("span", "All jobs", "name"));
     b.appendChild(el("span", money(t.cost), "cost"));
@@ -5125,6 +5075,7 @@ function render() {
     const b = el("button", null, "job");
     b.setAttribute("aria-pressed", String(r.id === selected));
     b.dataset.state = r.state;
+    b.dataset.id = r.id;
     b.appendChild(el("span", r.title, "name"));
     b.appendChild(el("span", r.cost, "cost"));
     b.appendChild(el("span", r.provider ? runner(r.provider) + " \u00b7 " + r.state : r.state, "status"));
@@ -5139,8 +5090,14 @@ function render() {
     list.appendChild(b);
   }
 
-  $("count").textContent = String(rows.length);
-  $("nojobs").hidden = rows.length > 0;
+  if (focused != null) {
+    const b = [...list.children].find((x) => x.dataset.id === focused);
+    if (b) b.focus({ preventScroll: true });
+  }
+
+  $("count").textContent = String(t.jobs);
+  $("nojobs").textContent = rows.length ? "Showing the newest " + s.jobs.length + " finished jobs" : "No jobs yet";
+  $("nojobs").hidden = rows.length > 0 && t.jobs <= rows.length;
 
   const acts = (s.activity || []).slice(0, 30);
   const box = $("activity");
@@ -5325,7 +5282,7 @@ function allTotals() {
   const t = {
     cost: (S.spent || 0) + (S.live || 0),
     in: 0, out: 0, seconds: 0, runs: 0, worst: false,
-    jobs: S.jobs.length + S.workers.length + S.queued.length,
+    jobs: S.counts.done + S.counts.failed + S.counts.running + S.counts.queued,
     parts: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
     byJob: [], byModel: {}
   };
@@ -5400,7 +5357,7 @@ function renderAll() {
   $("aState").textContent = c.running ? "Running" : "";
   $("aState").dataset.state = c.running ? "Running" : "";
   $("aMeta").textContent = S.count_since
-    ? "Counted since " + new Date(S.count_since).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })
+    ? "Costs, tokens and time counted since " + new Date(S.count_since).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })
     : "Every job in this project";
 
   const jobWords = [];
@@ -5413,7 +5370,7 @@ function renderAll() {
   facts("aFacts", [
     ["Total cost", money(t.cost) + (t.worst ? " (worst case)" : "")],
     ["Tokens", wait || shortNum(t.in) + " in \u00b7 " + shortNum(t.out) + " out"],
-    ["Jobs", jobWords.join(" \u00b7 ") || "0"],
+    ["Jobs, all time", jobWords.join(" \u00b7 ") || "0"],
     ["Job time", wait || longTime(t.seconds)],
     ["Average per run", wait || (t.runs ? money(t.cost / t.runs) : "-")],
     ["Cache reads", wait || (t.in ? Math.round(100 * t.parts.cache_read / t.in) + "% of tokens in" : "-")]
@@ -5481,23 +5438,34 @@ async function loadUsage() {
   }
 }
 
+let handover = "";  // what Copy copies: never a placeholder or an error
+
 async function loadHandover() {
-  $("btnCopyHandover").disabled = !selected;
-  $("handoverText").textContent = selected ? "..." : "Select a job first";
-  $("handoverText").classList.toggle("none", !selected);
+  const id = selected;
+  const box = $("handoverText");
+  handover = "";
+  $("btnCopyHandover").disabled = true;
+  box.textContent = id ? "..." : "Select a job first";
+  box.classList.toggle("none", !id);
+  if (!id) return;
 
-  if (!selected) return;
-
+  let text, ok = false;
   try {
-    $("handoverText").textContent = (await api("/api/handover?id=" + encodeURIComponent(selected))).text;
+    text = (await api("/api/handover?id=" + encodeURIComponent(id))).text;
+    ok = true;
   } catch (e) {
-    $("handoverText").textContent = e.message;
+    text = e.message;
   }
+  if (selected !== id) return;
+  box.textContent = text;
+  if (ok) handover = text;
+  $("btnCopyHandover").disabled = !ok;
 }
 
 /* Settings sheet */
 function openSettings() {
   $("sheetMessage").textContent = "";
+  $("settingsError").hidden = true;
   $("dlgSettings").showModal();
   loadUsage().catch((e) => say(e.message, true));
   loadHandover();
@@ -5550,6 +5518,7 @@ $("cancelProject").addEventListener("click", async () => {
   if (S.project) return $("dlgProject").close();
   try {
     await api("/api/quit", {});
+    showStopped();
     $("projectForm").hidden = true;
     $("projectTitle").textContent = "Sidecar stopped";
     $("projectHint").textContent = "You can close this tab.";
@@ -5587,8 +5556,18 @@ onSubmit("projectForm", async () => {
 });
 
 async function refresh() {
+  if (stopped) return;
   try {
-    S = await api("/api/state");
+    const next = await api("/api/state");
+    if (stopped) return;
+    const text = JSON.stringify(next);
+    // Nothing new: leave the page alone. A failed load (uKey or detailKey is empty) tries again.
+    if (text === shown && location.hash !== "#relaunch" && (!S.project || (uKey && (!selected || detailKey)))) {
+      if (S.project) syncInputs();
+      return;
+    }
+    S = next;
+    shown = text;
     const relaunch = location.hash === "#relaunch";
     if (relaunch) history.replaceState(null, "", location.pathname);
     if (S.project) render();
@@ -5596,9 +5575,18 @@ async function refresh() {
     if ((!S.project || relaunch) && !$("dlgProject").open) chooseProject(relaunch);
     $("projectBusy").hidden = !S.project || !S.workers.length;
   } catch (e) {
+    if (stopped) return;
+    shown = "";
     $("status").textContent = "Not reachable";
     $("status").dataset.state = "Failed";
   }
+}
+
+function showStopped() {
+  stopped = true;
+  $("status").textContent = "Stopped";
+  $("status").dataset.state = $("status").title = "";
+  for (const id of ["btnStart", "btnPause", "btnQuit", "btnSettings", "btnProject", "budgetSummary"]) $(id).disabled = true;
 }
 
 function onSubmit(id, fn) {
@@ -5613,7 +5601,9 @@ $("btnPause").addEventListener("click", () => act($("btnPause").dataset.mode ===
 
 $("btnQuit").addEventListener("click", async () => {
   if (await confirmBox("Quit Sidecar?", "Running jobs stop. Their spend so far is counted.", "Quit")) {
-    act("quit");
+    if (!await act("quit")) return;
+    showStopped();
+    say("Sidecar stopped. You can close this tab.");
   }
 });
 
@@ -5690,14 +5680,12 @@ $("btnSetup").addEventListener("click", () => copySetup("setupNote"));
 $("btnSetup2").addEventListener("click", () => copySetup("setupNote2"));
 
 $("btnCopyHandover").addEventListener("click", async () => {
-  const t = $("handoverText").textContent;
-  if (selected && t) {
-    say((await copyText(t)) ? "Hand-over copied." : "Could not copy. Try again.");
-  }
+  if (handover) say((await copyText(handover)) ? "Hand-over copied." : "Could not copy. Try again.");
 });
 
 refresh();
-setInterval(refresh, 1500);
+setInterval(() => { if (!document.hidden) refresh(); }, 1500);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 </script>
 </body>
 </html>

@@ -386,3 +386,34 @@ def test_session_actions_validate_and_keep_provider(live):
     job = core.parse_job(queued.read_text())
     assert not job.resume and job.body.strip() == "Original task" and job.provider == "codex"
     assert job.timeout_min == 7 and job.outputs == ("docs/test.md",)
+
+
+def test_unexpected_errors_and_odd_tokens_get_an_answer(live, monkeypatch):
+    app, _, _ = live
+    assert req(app, "GET", "/api/state", token="\xe9")[0] == 403
+
+    def broken(*args):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(app.w, "usage", broken)
+    status, _, body = req(app, "GET", "/api/usage")
+    assert status == 500 and "PermissionError" in json.loads(body)["error"]
+    monkeypatch.setattr(app.w, "set_parallel", broken)
+    assert req(app, "POST", "/api/parallel", {"parallel": 2})[0] == 500
+
+
+def test_start_launches_waiting_jobs_at_once(live):
+    app, _, _ = live
+    app.act("setup/key", {"key": KEY})
+    app.act("cap", {"cap": 5})
+    core.atomic_write(app.w.dirs["queue"] / "j.md", "---\ntitle: Now\n---\nFAKE sleep=5")
+    with app.lock:
+        app.act("start", {})
+        assert "j" in app.w.running
+
+
+def test_cap_action_needs_real_booleans_and_numbers(live):
+    app, _, _ = live
+    for body in ({"cap": 5, "restart": "false"}, {"cap": True}, {"cap": None}):
+        assert req(app, "POST", "/api/cap", body)[0] == 400
+    assert app.state()["cap"] is None

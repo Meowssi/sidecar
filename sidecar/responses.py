@@ -211,7 +211,8 @@ def checked_edits(files, outputs, edits, redact):
                 or "\0" in after or redact(after) != after or SECRET.search(after)):
             raise Failure("Refused an unsafe or undeclared edit.")
         old = files[name] or ""
-        if (old and (not before or old.count(before) != 1)) or (not old and before):
+        at = old.find(before)  # str.count misses overlapping matches ("aa" in "aaa")
+        if (old and (not before or at < 0 or old.find(before, at + 1) >= 0)) or (not old and before):
             raise Failure("An edit did not uniquely match the original file.")
         new = old.replace(before, after, 1) if old else after
         if new == old or not new.strip() or len(new.encode("utf-8")) > MAX_BYTES:
@@ -237,7 +238,10 @@ def apply(changes, files, run, locked, tmp, redact, check):
     staged = {}
     try:
         for name, text in changes.items():
-            with tempfile.NamedTemporaryFile(dir=tmp, delete=False) as f:
+            # Moving into place needs one filesystem; a worktree can be on another drive.
+            folder = (run.cwd / name).parent
+            near = tmp if os.stat(tmp).st_dev == os.stat(folder).st_dev else folder
+            with tempfile.NamedTemporaryFile(dir=near, prefix=".sidecar-", delete=False) as f:
                 staged[name] = Path(f.name)
                 f.write(text.encode("utf-8"))
         if files != read_files(run, locked, redact):

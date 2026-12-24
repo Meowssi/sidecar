@@ -1,3 +1,3 @@
-"""Sidecar: runs queued job files as headless runs of the Claude Code program on your own API key, under one spend cap."""
+"""Sidecar: runs queued job files with Claude Code, Codex CLI or the OpenAI API on your own keys, under one spend cap."""
 
 __version__ = "0.1.0"

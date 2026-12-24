@@ -73,7 +73,8 @@ def test_review_usage_retry_and_key_accounting(tmp_path, monkeypatch):
     assert OPENAI not in json.dumps(body)
     info = w.job_info("review")
     assert info["meta"]["result"] == "pass" and info["meta"]["provider"] == "openai"
-    assert info["tokens"]["cache_read"] == 400 and info["tokens"]["in"] == 1000
+    tokens = core.replay_log(w.log_path("review")).tokens()
+    assert tokens["cache_read"] == 400 and tokens["in"] == 1000
     assert w.spent == pytest.approx(.00498)
     assert w.key_room("openai") == w.key_room("codex") == 2 - .00498
     assert w.state["key_spent"]["claude"] == 0
@@ -228,7 +229,7 @@ def test_interrupted_retry_keeps_direct_scope(tmp_path, note):
     text = job("inputs: a.txt\noutputs: b.txt\ntimeout_min: 3")
     (w.dirs["running"] / "task.md").write_text(text)
     if note:
-        w._save_run(core.parse_job(text, "task"), "", "Check", .04)
+        w._save_run("run-1", core.parse_job(text, "task"), "", "Check", .04)
     w = make(tmp_path, cap=None, openai_key=OPENAI)
     assert w.reserved() == (.04 if note else 0)
     w.retry("task")
@@ -315,3 +316,8 @@ def test_one_openai_key_and_cap_in_both_routes(live):
     assert app.w.key_for("openai") == vault.for_provider("codex").get() == OPENAI
     assert req(app, "POST", "/api/forget", {"provider": "openai"})[0] == 200
     assert not app.w.has_key()
+
+
+def test_overlapping_match_is_ambiguous():
+    with pytest.raises(responses.Failure):
+        responses.checked_edits({"a.md": "aaa"}, ("a.md",), [{"path": "a.md", "before": "aa", "after": "b"}], str)
