@@ -597,11 +597,12 @@ def append_ledger(path: Path, job_id: str, model: str, cost: float, duration: fl
 
 def read_ledger(path: Path) -> list[dict]:
     path = Path(path)
-    if not path.exists():
+    try:
+        with path.open(encoding="utf-8", newline="") as f:
+            # A row cut short by a crash or a full disk is written again whole: counting both would double it.
+            return [r for r in csv.DictReader(f) if r.get("result", "?")]
+    except FileNotFoundError:
         return []
-    with path.open(encoding="utf-8", newline="") as f:
-        # A row cut short by a crash or a full disk is written again whole: counting both would double it.
-        return [r for r in csv.DictReader(f) if r.get("result", "?")]
 
 
 def ledger_by_provider(path: Path, since: str | None = None) -> dict[str, float]:
@@ -1401,7 +1402,7 @@ def _fingerprint(p: Path, contents: bool = True) -> str | None:
             return f"folder {info.st_mtime_ns}"
         if not stat.S_ISREG(info.st_mode):  # opening a pipe or a device could block the scheduler
             return UNREADABLE
-        if not contents:
+        if not contents or info.st_nlink > 1:  # a hard link may be another name for a private file
             return f"file {info.st_mtime_ns} {info.st_size}"
         with p.open("rb") as f:
             return hashlib.file_digest(f, "sha256").hexdigest()
@@ -1478,6 +1479,7 @@ class Sidecar:
         self._lock = threading.RLock()
         self._ended: dict[str, tuple] = {}  # job id -> run id and its running/ files, kept until its charge is saved
         self._replays: dict[str, StreamState] = {}  # logs already read for jobs still to be recovered
+        self._unwritten: dict[str, tuple] = {}  # job id -> its report's path and text, while that write fails
         self._told: set[str] = set()  # recovery problems already logged
         self._unsaved = False  # a charge is counted here but not in state.json yet
         self.state = self._load_state()
@@ -1509,11 +1511,10 @@ class Sidecar:
     def _load_state(self) -> dict:
         p = self.root / "state.json"
         raw: object = {}
-        if p.exists():
-            try:
-                raw = json.loads(p.read_text(encoding="utf-8"))
-            except ValueError:
-                raw = {}  # an unreadable file raises instead: saving defaults over it would lose the caps
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            raw = {}  # a file that cannot be read raises instead: saving defaults over it would lose the caps
         if not isinstance(raw, dict):
             raw = {}
         cap = _state_number(raw.get("cap"), None)
@@ -1557,6 +1558,8 @@ class Sidecar:
         if self._unsaved:
             return
         for job_id, (_, *paths) in list(self._ended.items()):
+            if job_id in self._unwritten:
+                continue  # after a restart they are all that is left to make a report from
             try:
                 for p in paths:
                     p.unlink(missing_ok=True)
@@ -1696,7 +1699,11 @@ class Sidecar:
         for job_id in sorted(self._unrecovered):
             f = self.dirs["running"] / f"{job_id}.md"
             try:
-                if f.exists():  # else someone removed it by hand
+                try:
+                    f.stat()  # not exists(): that also says no when the file cannot be reached
+                except FileNotFoundError:
+                    pass  # someone removed it by hand
+                else:
                     self._recover_run(f)
                 self._unrecovered.discard(job_id)
                 self._replays.pop(job_id, None)
@@ -1719,7 +1726,8 @@ class Sidecar:
         run_id = info.get("run_id") if isinstance(info.get("run_id"), str) else ""
         # An older version noted no id. This one stays the same for as long as the file does.
         run_id = run_id or f"{f.stem}-{f.stat().st_mtime_ns}"
-        if run_id in self.state["charged"]:  # it had finished; only the cleanup was left
+        charged = run_id in self.state["charged"]
+        if charged and self.report_path(f.stem):  # it had finished; only the cleanup was left
             self._ended[f.stem] = (run_id, f, side)
             self._clear_ended()
             return
@@ -1769,12 +1777,21 @@ class Sidecar:
         result, duration = "interrupted", 0.0
         if finished:
             result = finished["meta"].get("result") or result
+            try:  # the report has the full measure even if the log could not be written
+                reported = _state_number(float(finished["meta"].get("cost_usd", "0").split()[0]), 0.0)
+                cost = reported if reported > cost + 0.0001 else cost  # it is rounded to 4 decimals
+            except (ValueError, IndexError):
+                pass
             try:
                 duration = _state_number(float(finished["meta"].get("duration_s", 0)), 0.0)
             except ValueError:
                 pass
         else:
             atomic_write(self.dirs["failed"] / f.name, self.redact(report))
+        if charged:  # only its report was missing
+            self._ended[f.stem] = (run_id, f, side)
+            self._clear_ended()
+            return
         self.state["unconfirmed"] += hold
         self._charge(run_id, f.stem, title, provider, model, result, duration, st, cost, priced, how)
         self.log(f"{f.stem}: left in running/ by an earlier run, {'already finished' if finished else 'moved to failed/'}, charged ${cost:.2f} ({how})")
@@ -1863,20 +1880,29 @@ class Sidecar:
         return ok
 
     def _record_sizes(self) -> list[int]:
-        return [p.stat().st_size if p.exists() else 0 for p in (self.ledger, self.usage_file)]
+        sizes = []
+        for p in (self.ledger, self.usage_file):
+            try:
+                sizes.append(p.stat().st_size)
+            except OSError:
+                sizes.append(0)
+        return sizes
 
     def _skip_written_records(self) -> None:
         """After a crash between writing a record and saving that it was written. Raises OSError
         while a file cannot be read: appending without this check could list a run twice."""
         rows = {(r.get("time"), r.get("id")) for r in read_ledger(self.ledger)}
         used = set()
-        if self.usage_file.exists():
-            for line in self.usage_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                try:
-                    u = json.loads(line)
-                    used.add((u["time"], u["id"]))
-                except (ValueError, KeyError, TypeError):
-                    continue
+        try:
+            lines = self.usage_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        except FileNotFoundError:
+            lines = []
+        for line in lines:
+            try:
+                u = json.loads(line)
+                used.add((u["time"], u["id"]))
+            except (ValueError, KeyError, TypeError):
+                continue
         for p in self.state["pending"]:
             if p.get("row") and (p["row"][5], p["row"][0]) in rows:
                 p["row"] = None
@@ -2034,6 +2060,13 @@ class Sidecar:
 
     def tick(self) -> None:
         self._collect()
+        self._cap_check()  # before anything that reads or writes other files, which may fail
+        for job_id, (dest, text) in list(self._unwritten.items()):
+            try:
+                atomic_write(dest, text)
+                del self._unwritten[job_id]
+            except OSError:
+                pass
         if self._unrecovered:
             self._recover_running()
         if self._unsaved:
@@ -2045,7 +2078,6 @@ class Sidecar:
             self._clear_ended()
         self._write_records()
         cap = self.state["cap"]
-        self._cap_check()
         self.waiting_room = False
         self.worktree_errors.clear()
         if cap is not None and self.has_key() and self.started and not (self._unrecovered or self.paused or self.cap_reached):
@@ -2613,8 +2645,7 @@ class Sidecar:
         if job.resume:
             lines += ["## Your message", "", job.body.strip(), ""]
         lines += ["## Brief", "", (run.brief or job.body).strip(), ""]
-        dest = self.dirs["done" if passed else "failed"] / f"{job.id}.md"
-        atomic_write(dest, self.redact(redact("\n".join(lines), key)))
+        self._write_report(job.id, "done" if passed else "failed", self.redact(redact("\n".join(lines), key)))
         run.charged = True
         self._charge(run.run_id, job.id, job.title, job.provider, job.model, result, duration, run.live, cost, priced, cost_note)
         try:
@@ -2626,6 +2657,15 @@ class Sidecar:
         if auth and run.key == self.key_for(job.provider):
             self.refused.add(key_slot(job.provider))
             self.log(f"{job.id}: {self.provider_block(job.provider)}")
+
+    def _write_report(self, job_id: str, folder: str, text: str) -> None:
+        """Never raises: a full disk must not hide what the job spent. The next ticks try again."""
+        dest = self.dirs[folder] / f"{job_id}.md"
+        try:
+            atomic_write(dest, text)
+        except OSError as e:
+            self._unwritten[job_id] = (dest, text)
+            self.log(f"{job_id}: could not write its report ({type(e).__name__}); trying again every second")
 
     def _finish_fallback(self, run: Run) -> None:
         """_finish crashed: charge what it spent and move the job out of running/."""
@@ -2645,10 +2685,7 @@ class Sidecar:
             + "\n\n## Brief\n\n"
             + (run.brief or job.body)
         )
-        try:
-            atomic_write(self.dirs["failed"] / f"{job.id}.md", self.redact(report))
-        except OSError as e:  # a full disk must not hide what the job spent
-            self.log(f"{job.id}: could not write any report ({type(e).__name__})")
+        self._write_report(job.id, "failed", self.redact(report))
         run.charged = True
         self._charge(run.run_id, job.id, job.title, job.provider, job.model, "error", time.time() - run.started,
                      run.live, cost, how == "counted", note)

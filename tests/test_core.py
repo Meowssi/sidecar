@@ -1241,7 +1241,8 @@ def test_running_files_stay_until_the_charge_is_saved(tmp_path, monkeypatch, res
         assert make(tmp_path, cap=None).spent == pytest.approx(sonnet_steps(3))
 
 
-def test_spend_counts_when_no_report_can_be_written(tmp_path, monkeypatch):
+@pytest.mark.parametrize("restart", (True, False))
+def test_spend_counts_when_no_report_can_be_written(tmp_path, monkeypatch, restart):
     w = make(tmp_path)
     drop(w, "j", job_text())
     write = core.atomic_write
@@ -1254,6 +1255,14 @@ def test_spend_counts_when_no_report_can_be_written(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "atomic_write", full)
     run_until_idle(w)
     assert w.spent == pytest.approx(sonnet_steps(3)) and len(core.read_ledger(w.ledger)) == 1
+    monkeypatch.setattr(core, "atomic_write", write)
+    if restart:
+        w = make(tmp_path, cap=None)
+    w.tick()
+    w.tick()
+    assert w.job_info("j")["meta"]["result"] == ("interrupted" if restart else "pass")
+    assert w.spent == pytest.approx(sonnet_steps(3)) and len(core.read_ledger(w.ledger)) == 1
+    assert not list(w.dirs["running"].iterdir())
 
 
 def test_outputs_are_read_outside_the_scheduler(tmp_path, monkeypatch):
@@ -1304,9 +1313,10 @@ def test_owed_records_wait_for_a_locked_usage_file(tmp_path, monkeypatch):
 
 def test_recovery_keeps_a_finished_runs_result_and_duration(tmp_path):
     w = make(tmp_path)
-    core.atomic_write(w.dirs["done"] / "j.md", "---\nid: j\nresult: pass\nduration_s: 12.5\n---\n")
+    core.atomic_write(w.dirs["done"] / "j.md", "---\nid: j\nresult: pass\ncost_usd: 0.2500 (counted)\nduration_s: 12.5\n---\n")
     crashed(w, "j")
     w = make(tmp_path, cap=None)
+    assert core.read_ledger(w.ledger)[0]["cost_usd"] == "0.250000"  # its log is gone, its report is not
     row = json.loads(w.usage_file.read_text())
     assert row["result"] == "pass" and row["duration_s"] == 12.5
 
@@ -1479,3 +1489,28 @@ def test_a_row_that_landed_before_the_write_failed_is_not_added_again(tmp_path, 
     run_until_idle(w)
     w.tick()
     assert failed and len(core.read_ledger(w.ledger)) == 1 and w.usage()["runs"] == 1 and not w.state["pending"]
+
+
+def test_caps_hold_while_record_files_fail(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    checked = []
+    monkeypatch.setattr(w, "_cap_check", lambda: checked.append(1))
+    monkeypatch.setattr(w, "_write_records", lambda: 1 / 0)
+    w.safe_tick()
+    assert checked
+    stat = Path.stat
+
+    def broken(self, **kw):
+        if self.name in ("ledger.csv", "usage.jsonl"):
+            raise PermissionError("no access")
+        return stat(self, **kw)
+
+    monkeypatch.setattr(Path, "stat", broken)
+    assert w._record_sizes() == [0, 0]
+
+
+def test_a_hard_linked_output_is_not_read(tmp_path):
+    p = tmp_path / "a.md"
+    p.write_text("x")
+    os.link(p, tmp_path / "b.md")
+    assert core._fingerprint(p).startswith("file ")
