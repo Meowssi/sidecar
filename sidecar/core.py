@@ -1,6 +1,6 @@
 """Sidecar: spend your own API key on queued headless jobs in one project folder.
 
-Sidecar runs Claude Code or Codex
+Sidecar runs Claude Code, Codex or one OpenAI API request
 once per job file in <project>/.sidecar/queue/<id>.md (format: job_template.md), with the
 key only in that child's environment. It reads the events live into a step list and a
 redacted per-job log (.sidecar/logs/<id>.jsonl), writes the report to .sidecar/done/ or
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import functools
 import hashlib
 import io
 import json
@@ -24,15 +25,18 @@ import math
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import tomllib
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 from . import codex, responses
 
@@ -41,7 +45,7 @@ HERE = Path(__file__).resolve().parent
 APP_NAME = "Sidecar"
 APP_SLUG = "sidecar"
 STATE_DIR_NAME = f".{APP_SLUG}"
-STATE_SUBDIRS = ("queue", "running", "done", "failed", "tmp", "logs", "history", "held", "briefs")
+STATE_SUBDIRS = ("queue", "running", "done", "failed", "tmp", "logs", "history", "briefs")
 CONFIG_NAME = f"{APP_SLUG}.toml"  # optional project rules file
 DEFAULT_PORT = 7840
 
@@ -63,16 +67,15 @@ PROVIDER_EFFORTS = {"claude": EFFORTS, "codex": codex.EFFORTS, "openai": respons
 DEFAULT_LANES = {"main": 2}  # sidecar.toml [lanes] replaces this
 DEFAULT_PARALLEL = 3  # "jobs at once": total running jobs across all lanes (saved in state.json)
 MAX_PARALLEL = 10
-LANE_LIMITS = dict(DEFAULT_LANES)  # the lanes of the loaded sidecar.toml (set by load_config users)
 DEFAULT_TIMEOUT_MIN = 60.0
 MAX_TIMEOUT_MIN = 240.0
 MIN_JOB_BUDGET = 1.0  # below this much room under the cap no job starts
-AUTO_IDLE_S = 120
 KILL_WAIT_S = 30  # every wait after a kill has this timeout
 MAX_OUTPUT_BYTES = 8 * 1024 * 1024  # tail of a child's stdout/stderr that is kept
 MAX_LOG_LINE = 200_000  # one stream event kept in the job log, after redaction
+CHARGED_KEPT = 50  # run ids kept in state.json, besides those whose running/ files are still there
 STEPS_KEPT = 40  # plain-words steps kept in memory per running job
-SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,120}$")
+SESSION_RE = re.compile(r"\A[A-Za-z0-9_-]{1,120}\Z")  # session ids and job ids
 REDACTED = "[REDACTED]"
 # dontAsk: only tools pre-approved by ALLOWED_TOOLS run, everything else is denied without a
 # prompt (code.claude.com/docs/en/permission-modes). With CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 the
@@ -417,12 +420,14 @@ class Job:
     resume: str = ""  # session id within this provider
     inputs: tuple = ()  # explicitly scoped direct API reads
     outputs: tuple = ()  # project-relative files the job promises to change (checked at the end)
+    retry_outputs: tuple = ()  # a follow-up's original outputs: not checked, but Retry needs them
     provider: str = "claude"
     expected_worktree: str = ""  # a follow-up can require a folder, never select one
 
     def scope(self) -> str:
         return (f"timeout_min: {self.timeout_min}\noutputs: {', '.join(self.outputs)}\n"
-                f"inputs: {', '.join(self.inputs)}\n")
+                f"inputs: {', '.join(self.inputs)}\n"
+                + (f"retry_outputs: {', '.join(self.retry_outputs)}\n" if self.retry_outputs else ""))
 
 
 FRONT_KEYS = ("provider", "model", "effort", "lane", "title", "timeout_min", "resume", "inputs", "outputs")
@@ -444,7 +449,7 @@ def _meta_number(meta: dict, name: str, default):
 def parse_job(text: str, job_id: str = "", cfg: Config | None = None, default_provider: str | None = None) -> Job:
     """Read a job file. Model, effort and lane may be left out: sidecar.toml's defaults (or the
     first lane) fill them. Unknown front matter keys (an old per-job budget line too) are ignored."""
-    cfg = cfg or Config(lanes=dict(LANE_LIMITS))
+    cfg = cfg or Config()
     text = text.replace("\r\n", "\n").lstrip("\ufeff")
     if not text.startswith("---\n"):
         # A writer sometimes drops the opening ---: accept a file whose first line is a known
@@ -454,18 +459,18 @@ def parse_job(text: str, job_id: str = "", cfg: Config | None = None, default_pr
             text = "---\n" + text
         else:
             raise JobError("no front matter (the very first line must be ---)")
-    end = text.find("\n---", 3)
-    if end < 0:
-        raise JobError("front matter is not closed with ---")
+    close = re.compile(r"\n-{3,}[ \t]*(?=\n|\Z)").search(text, 3)
+    if not close:
+        raise JobError("front matter is not closed with a --- line")
     meta: dict[str, str] = {}
-    for number, line in enumerate(text[4:end].split("\n"), start=2):
+    for number, line in enumerate(text[4 : close.start()].split("\n"), start=2):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         k, sep, v = line.partition(":")
         if not sep:
             raise JobError(f"missing colon on front matter line {number}")
         meta[k.strip().lower()] = v.strip().strip("'\"")
-    body = text[end + 4 :].lstrip("-").lstrip("\n")
+    body = text[close.end() :].lstrip("\n")
     model = meta.get("model", "").lower()
     # Legacy queue files used this full name for the CLI's Sonnet alias.
     if model == "claude-sonnet-5-5":
@@ -495,17 +500,22 @@ def parse_job(text: str, job_id: str = "", cfg: Config | None = None, default_pr
     timeout = _meta_number(meta, "timeout_min", DEFAULT_TIMEOUT_MIN)
     if not 0 < timeout <= MAX_TIMEOUT_MIN:
         raise JobError(f"timeout_min must be above 0 and at most {MAX_TIMEOUT_MIN:g}")
-    outputs = []
-    for p in (x.strip().strip("'\"").replace("\\", "/") for x in meta.get("outputs", "").split(",")):
-        if not p:
-            continue
-        if p.startswith("/") or ":" in p or ".." in p.split("/"):
-            raise JobError(f"outputs must be paths inside the project folder: {p!r}")
-        outputs.append(p)
+
+    def project_paths(name: str) -> tuple:
+        paths = [x.strip().strip("'\"").replace("\\", "/") for x in meta.get(name, "").split(",")]
+        for p in paths:
+            if p.startswith("/") or ":" in p or ".." in p.split("/"):
+                raise JobError(f"{name} must be paths inside the project folder: {p!r}")
+        return tuple(p for p in paths if p)
+
+    outputs = project_paths("outputs")
     inputs = tuple(x.strip().replace("\\", "/") for x in meta.get("inputs", "").split(",") if x.strip())
     if inputs and provider != "openai":
         raise JobError("inputs requires the direct runner (provider: openai)")
     resume = meta.get("resume", "")
+    retry_outputs = project_paths("retry_outputs")
+    if retry_outputs and not resume:  # Retry would turn it into a wider scope than this job declared
+        raise JobError("retry_outputs is only for a follow-up; use outputs")
     if provider == "openai":
         if resume:
             raise JobError("OpenAI API jobs are stateless. Submit a new job with relevant context.")
@@ -527,7 +537,8 @@ def parse_job(text: str, job_id: str = "", cfg: Config | None = None, default_pr
         body=body,
         timeout_min=timeout,
         inputs=inputs,
-        outputs=tuple(outputs),
+        outputs=outputs,
+        retry_outputs=retry_outputs,
     )
 
 
@@ -559,22 +570,39 @@ def move_job(src: Path, dest_dir: Path) -> Path:
 LEDGER_HEADER = ["time", "id", "model", "cost_usd", "duration_s", "result"]
 
 
-def append_ledger(path: Path, job_id: str, model: str, cost: float, duration: float, result: str) -> None:
+def _end_line(path: Path) -> None:
+    """Close a line that a crash or a full disk cut short, so the next record is not joined to it."""
+    if path.exists():
+        with path.open("r+b") as f:
+            if f.seek(0, os.SEEK_END):
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    f.write(b"\n")
+
+
+def append_ledger(path: Path, job_id: str, model: str, cost: float, duration: float, result: str, when: str = "") -> None:
     path = Path(path)
+    header = ",".join(LEDGER_HEADER) + "\r\n"
     new = not path.exists()
-    with path.open("a", encoding="utf-8", newline="") as f:
+    if not new and path.stat().st_size < len(header):  # empty, or its first line was cut short
+        new = header.encode().startswith(path.read_bytes())
+    if not new:
+        _end_line(path)
+    with path.open("w" if new else "a", encoding="utf-8", newline="") as f:
         w = csv.writer(f)
         if new:
             w.writerow(LEDGER_HEADER)
-        w.writerow([datetime.now().isoformat(timespec="microseconds"), job_id, model, f"{cost:.6f}", f"{duration:.1f}", result])
+        w.writerow([when or datetime.now().isoformat(timespec="microseconds"), job_id, model, f"{cost:.6f}", f"{duration:.1f}", result])
 
 
 def read_ledger(path: Path) -> list[dict]:
     path = Path(path)
-    if not path.exists():
+    try:
+        with path.open(encoding="utf-8", newline="") as f:
+            # A row cut short by a crash or a full disk is written again whole: counting both would double it.
+            return [r for r in csv.DictReader(f) if r.get("result", "?")]
+    except FileNotFoundError:
         return []
-    with path.open(encoding="utf-8", newline="") as f:
-        return list(csv.DictReader(f))
 
 
 def ledger_by_provider(path: Path, since: str | None = None) -> dict[str, float]:
@@ -591,10 +619,6 @@ def ledger_by_provider(path: Path, since: str | None = None) -> dict[str, float]
             provider = "codex" if row.get("model") in (*codex.MODELS, *responses.MODELS) else "claude"
             totals[provider] += v
     return {p: round(n, 6) for p, n in totals.items()}
-
-
-def ledger_total(path: Path, since: str | None = None) -> float:
-    return round(sum(ledger_by_provider(path, since).values()), 6)
 
 
 def read_tail(path: Path, limit: int = MAX_OUTPUT_BYTES) -> str:
@@ -630,6 +654,8 @@ def child_env(key: str, provider: str = "claude", codex_home: Path | None = None
             "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX",
             "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
             "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_HOME", "CODEX_THREAD_ID"}
+    if os.environ.get("SIDECAR_LAUNCHER"):  # sidecar.cmd set these for itself, not for the jobs
+        drop |= {"SIDECAR_LAUNCHER", "NODEFAULTCURRENTDIRECTORYINEXEPATH"}
     env = {k: v for k, v in os.environ.items() if k.upper() not in drop}
     env["SIDECAR_JOB"] = "1"
     if provider == "codex":
@@ -946,6 +972,7 @@ WORST_CASE = PRICE_TABLE["worst_case"]
 PRICES_DATE = PRICE_TABLE["date"]
 
 
+@functools.lru_cache(maxsize=256)
 def price_key(model: str) -> str | None:
     """The PRICES key for a model id (a date suffix and `[1m]` are dropped), or None."""
     m = re.sub(r"\[.*?\]$", "", str(model or "").strip().lower())
@@ -954,25 +981,34 @@ def price_key(model: str) -> str | None:
     return m if m in PRICES else None
 
 
-def usage_tokens(u: dict) -> dict:
-    """API usage dict -> TOKEN_KEYS counts. An unsplit cache write counts at the 1-hour rate (the dearer one)."""
-    out = dict.fromkeys(TOKEN_KEYS, 0)
-    if not isinstance(u, dict):
-        return out
+def _usage_parts(u: dict) -> dict:
+    """API usage dict -> TOKEN_KEYS counts as reported, plus "cache_write", the undivided total."""
 
     def n(v):
         return int(v) if _finite_number(v) and v > 0 else 0
 
-    out["input"] = n(u.get("input_tokens"))
-    out["output"] = n(u.get("output_tokens"))
-    out["cache_read"] = n(u.get("cache_read_input_tokens"))
+    u = u if isinstance(u, dict) else {}
     cc = u.get("cache_creation")
-    total = n(u.get("cache_creation_input_tokens"))
-    if isinstance(cc, dict):
-        out["cache_write_5m"] = n(cc.get("ephemeral_5m_input_tokens"))
-        out["cache_write_1h"] = n(cc.get("ephemeral_1h_input_tokens"))
-    out["cache_write_1h"] += max(0, total - out["cache_write_5m"] - out["cache_write_1h"])
+    cc = cc if isinstance(cc, dict) else {}
+    return {
+        "input": n(u.get("input_tokens")),
+        "output": n(u.get("output_tokens")),
+        "cache_read": n(u.get("cache_read_input_tokens")),
+        "cache_write_5m": n(cc.get("ephemeral_5m_input_tokens")),
+        "cache_write_1h": n(cc.get("ephemeral_1h_input_tokens")),
+        "cache_write": n(u.get("cache_creation_input_tokens")),
+    }
+
+
+def _settle(parts: dict) -> dict:
+    """TOKEN_KEYS counts. A cache write with no split counts at the 1-hour rate (the dearer one)."""
+    out = {k: parts[k] for k in TOKEN_KEYS}
+    out["cache_write_1h"] += max(0, parts["cache_write"] - out["cache_write_5m"] - out["cache_write_1h"])
     return out
+
+
+def usage_tokens(u: dict) -> dict:
+    return _settle(_usage_parts(u))
 
 
 def model_usage_tokens(mu: dict) -> dict:
@@ -1008,13 +1044,29 @@ def cap_price_tokens(model: str, t: dict) -> tuple[float, bool]:
     return sum(t.get(x, 0) * WORST_CASE[i] for i, x in enumerate(TOKEN_KEYS)) / 1_000_000, False
 
 
-def _add_tokens(a: dict, b: dict) -> dict:
-    return {k: a.get(k, 0) + b.get(k, 0) for k in TOKEN_KEYS}
+def _add_tokens(total: dict, more: dict) -> None:
+    for k in TOKEN_KEYS:
+        total[k] += more[k]
 
 
 def tokens_in(t: dict) -> int:
     """Everything the model read: fresh input plus cache reads and writes."""
     return t.get("input", 0) + t.get("cache_read", 0) + t.get("cache_write_5m", 0) + t.get("cache_write_1h", 0)
+
+
+def _cached(method):
+    """For StreamState readers. A worker thread feeds events while the scheduler and the page read
+    totals, so take the lock, and keep the answer until the next event. Callers must not change it."""
+    name = method.__name__
+
+    @functools.wraps(method)
+    def read(self):
+        with self._lock:
+            if name not in self._memo:
+                self._memo[name] = method(self)
+            return self._memo[name]
+
+    return read
 
 
 class StreamState:
@@ -1030,7 +1082,7 @@ class StreamState:
         self.model = ""
         self.steps: list[tuple[float, str]] = []
         self.result: dict | None = None
-        self.msgs: dict[str, dict] = {}  # message id -> {"agent", "model", "tokens"}
+        self.msgs: dict[str, dict] = {}  # message id -> {"agent", "model", "parts", "tokens"}
         self.current: dict[str, str] = {}  # agent key -> message id of its reply in progress
         self.agents: dict[str, dict] = {}  # agent key -> {"name", "type", "model"}
         self.files: list[str] = []  # paths given to Edit / Write / NotebookEdit
@@ -1039,20 +1091,29 @@ class StreamState:
         self._tool_names: dict[str, str] = {}  # tool_use id -> tool name
         self.auth_error = False
         self.events = 0
+        self._lock = threading.RLock()
+        self._memo: dict[str, object] = {}
 
     def _agent(self, key: str) -> dict:
         return self.agents.setdefault(key, {"name": "Main agent" if not key else "Helper", "type": "", "model": ""})
 
     def _usage(self, key: str, mid: str, model: str, usage: dict) -> None:
-        rec = self.msgs.setdefault(mid, {"agent": key, "model": "", "tokens": dict.fromkeys(TOKEN_KEYS, 0)})
+        rec = self.msgs.setdefault(mid, {"agent": key, "model": "", "parts": _usage_parts({}), "tokens": {}})
         if model:
             rec["model"] = model
             if not self._agent(key)["model"]:
                 self._agent(key)["model"] = model
-        new = usage_tokens(usage)
-        rec["tokens"] = {k: max(rec["tokens"][k], new[k]) for k in TOKEN_KEYS}
+        # Largest first, split second: an early event may give a cache write with no split.
+        new = _usage_parts(usage)
+        rec["parts"] = {k: max(v, new[k]) for k, v in rec["parts"].items()}
+        rec["tokens"] = _settle(rec["parts"])
 
     def feed(self, ev: dict, now: float) -> list[str]:
+        with self._lock:
+            self._memo.clear()
+            return self._feed(ev, now)
+
+    def _feed(self, ev: dict, now: float) -> list[str]:
         self.events += 1
         new: list[str] = []
         if not self.session_id and isinstance(ev.get("session_id"), str) and SESSION_RE.match(ev["session_id"]):
@@ -1129,16 +1190,18 @@ class StreamState:
         self.steps = (self.steps + [(now, s) for s in new])[-STEPS_KEPT:]
         return new
 
+    @_cached
     def stream_tokens(self) -> dict:
         out = dict.fromkeys(TOKEN_KEYS, 0)
         for m in self.msgs.values():
-            out = _add_tokens(out, m["tokens"])
+            _add_tokens(out, m["tokens"])
         return out
 
     def _model_usage(self) -> dict:
         mu = (self.result or {}).get("modelUsage")
         return mu if isinstance(mu, dict) and mu else {}
 
+    @_cached
     def totals(self) -> dict:
         """Whole-job tokens: the result's modelUsage when there is one, else the stream's running count."""
         mu = self._model_usage()
@@ -1146,15 +1209,17 @@ class StreamState:
             out = dict.fromkeys(TOKEN_KEYS, 0)
             for v in mu.values():
                 if isinstance(v, dict):
-                    out = _add_tokens(out, model_usage_tokens(v))
+                    _add_tokens(out, model_usage_tokens(v))
             return out
         return self.stream_tokens()
 
+    @_cached
     def tokens(self) -> dict:
         """Page and report shape: tokens in (input + cache) and out, plus the parts."""
         t = self.totals()
         return {"in": tokens_in(t), "out": t["output"], **t}
 
+    @_cached
     def counted_cost(self) -> tuple[float, bool]:
         """(dollars counted from the stream's tokens so far, every model had a price). A model with
         no price is charged at the worst-case rates, so the cap still holds."""
@@ -1165,6 +1230,7 @@ class StreamState:
             priced = priced and ok
         return total, priced
 
+    @_cached
     def job_cost(self) -> tuple[float, bool]:
         """(measured dollars for the whole run, every model had a price). The result's modelUsage
         holds every token (the stream misses some final output counts); without a result, or when
@@ -1183,6 +1249,7 @@ class StreamState:
             return total, ok_all
         return counted, priced
 
+    @_cached
     def agent_rows(self) -> list[dict]:
         """One row per agent from the stream, plus a "Not matched to an agent" row per model when
         the result's modelUsage holds more than the stream showed (the CLI does not stream every
@@ -1192,7 +1259,7 @@ class StreamState:
             key = m["agent"]
             a = self._agent(key)
             r = rows.setdefault(key, {"name": a["name"], "type": a["type"], "model": a["model"] or m["model"] or self.model, "tokens": dict.fromkeys(TOKEN_KEYS, 0), "cost": 0.0, "priced": True})
-            r["tokens"] = _add_tokens(r["tokens"], m["tokens"])
+            _add_tokens(r["tokens"], m["tokens"])
             c = price_tokens(m["model"] or self.model, m["tokens"])
             if c is None:
                 r["priced"] = False
@@ -1212,7 +1279,7 @@ class StreamState:
             seen = dict.fromkeys(TOKEN_KEYS, 0)
             for m in self.msgs.values():
                 if price_key(m["model"] or self.model) == price_key(model) or (m["model"] or self.model) == model:
-                    seen = _add_tokens(seen, m["tokens"])
+                    _add_tokens(seen, m["tokens"])
             gap = {k: max(0, final[k] - seen[k]) for k in TOKEN_KEYS}
             if any(gap.values()):
                 cost = price_tokens(model, gap)
@@ -1220,23 +1287,34 @@ class StreamState:
         return out
 
 
-def replay_log(path: Path) -> "StreamState":
-    """Feed a Sidecar job log (`{"t": .., "e": event}` lines) through a fresh StreamState."""
+CONTINUED = "Continued the same"  # how the run_start line of a follow-up begins
+
+
+def replay_log(path: Path, session: bool = False, strict: bool = False) -> StreamState:
+    """Feed a Sidecar job log (`{"t": .., "e": event}` lines) through a fresh StreamState. Holds the
+    last run only (each run has its own usage), or with `session` the last fresh start and every
+    follow-up since. With `strict` a log that exists but cannot be read raises OSError."""
     st = StreamState()
     try:
-        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+        # newline="\n": str.splitlines would also break a record at a U+2028 inside its text.
+        with Path(path).open(encoding="utf-8", errors="replace", newline="\n") as f:
+            for line in f:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                ev = rec["e"] if isinstance(rec.get("e"), dict) else rec
+                if ev.get("type") == "sidecar" and ev.get("run_start"):
+                    if not (session and str(ev.get("text")).startswith(CONTINUED)):
+                        st = StreamState()
+                st.feed(ev, float(rec["t"]) if _finite_number(rec.get("t")) else 0.0)
+    except FileNotFoundError:
+        pass
     except OSError:
-        return st
-    for line in lines:
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            continue
-        ev = rec.get("e") if isinstance(rec, dict) and isinstance(rec.get("e"), dict) else rec
-        if isinstance(ev, dict):
-            if ev.get("type") == "sidecar" and ev.get("run_start"):
-                st = StreamState()  # a retry or continuation has its own usage
-            st.feed(ev, float(rec.get("t") or 0) if isinstance(rec, dict) and _finite_number(rec.get("t")) else 0.0)
+        if strict:
+            raise
     return st
 
 
@@ -1283,6 +1361,7 @@ class Run:
     job: Job
     path: Path
     started: float
+    run_id: str  # one per run (retries reuse the job id), so a run is charged once even across a crash
     cwd: Path
     room: float  # room under the cap at start: only the program's silent --max-budget-usd stop
     proc: subprocess.Popen | None = None
@@ -1307,23 +1386,38 @@ class Run:
     live: StreamState = field(default_factory=StreamState)
     brief: str = ""  # the original brief (a continuation's body is only the new message)
     history: str = ""  # path of the earlier report a continuation or retry replaced
-    outputs_mtime: dict = field(default_factory=dict)  # job `outputs:` path -> mtime at start (None: missing)
+    outputs_before: dict = field(default_factory=dict)  # job `outputs:` path -> its fingerprint at start
+    outputs_after: dict = field(default_factory=dict)  # the same, once the program has ended
 
 
-def _mtime(p: Path) -> float | None:
+UNREADABLE = "unreadable"
+
+
+def _fingerprint(p: Path, contents: bool = True) -> str | tuple | None:
+    """What a declared output holds (None: missing). A file is (digest, date, size). Its digest is
+    empty when its contents are not Sidecar's to read (`contents` False, or a hard link)."""
     try:
-        return p.stat().st_mtime_ns
-    except OSError:
+        info = p.stat()
+        if stat.S_ISDIR(info.st_mode):
+            return f"folder {info.st_mtime_ns}"
+        if not stat.S_ISREG(info.st_mode):  # opening a pipe or a device could block the scheduler
+            return UNREADABLE
+        digest = ""
+        if contents and info.st_nlink == 1:  # a hard link may be another name for a private file
+            with p.open("rb") as f:
+                digest = hashlib.file_digest(f, "sha256").hexdigest()
+        return digest, info.st_mtime_ns, info.st_size
+    except FileNotFoundError:
         return None
+    except OSError:
+        return UNREADABLE
 
 
-@dataclass
-class Finished:
-    id: str
-    title: str
-    model: str
-    result: str
-    cost: float
+def _same_print(a, b) -> bool:
+    """A changed date alone is not a changed file, unless the date and size are all there is."""
+    if isinstance(a, tuple) and isinstance(b, tuple):
+        return a[0] == b[0] if a[0] and b[0] else a[1:] == b[1:]
+    return a == b
 
 
 # Plain words for each result, for the page and the reports.
@@ -1362,15 +1456,12 @@ class Sidecar:
     repo: Path  # the project folder jobs run in
     claude_cmd: list[str]
     api_key: str = field(repr=False)
-    clock: object = time.time
     cap: float | None = None  # sets the cap; None keeps the saved one (no default: the user types it)
     cfg: Config | None = None  # sidecar.toml; None reads it from the project folder
     permission_mode: str = DEFAULT_PERMISSION_MODE
     started: bool = True  # the page creates Sidecar with False; nothing runs until Start
     running: dict = field(default_factory=dict)
-    finished: list = field(default_factory=list)
     paused: bool = False
-    stopping: bool = False
     cap_reached: bool = False
     waiting_room: bool = False  # under the cap, but running jobs hold the rest of it; clears each tick
     message: str = ""
@@ -1392,8 +1483,15 @@ class Sidecar:
         self.usage_file = self.root / "usage.jsonl"
         self._keys = sorted((key for key in (self.api_key, self.openai_key) if key), key=len, reverse=True)
         self.activity: list[dict] = []  # newest last
+        self._reports: dict[str, tuple] = {}  # report path -> (mtime and size, its row for the page)
         self._lock = threading.RLock()
+        self._ended: dict[str, tuple] = {}  # job id -> run id and its running/ files, kept until its charge is saved
+        self._replays: dict[str, StreamState] = {}  # logs already read for jobs still to be recovered
+        self._unwritten: dict[str, tuple] = {}  # job id -> its report's path and text, while that write fails
+        self._told: set[str] = set()  # recovery problems already logged
+        self._unsaved = False  # a charge is counted here but not in state.json yet
         self.state = self._load_state()
+        self._unchecked = bool(self.state["pending"])  # a crash may have come after writing these
         if self.cap is not None:
             if self.state["cap"] is None:
                 self.state["count_since"] = datetime.now().isoformat(timespec="microseconds")
@@ -1404,17 +1502,15 @@ class Sidecar:
             for p in PROVIDERS:
                 self.state["key_spent"][p] = max(self.state["key_spent"][p], recorded[p])
             self.state["spent"] = max(self.state["spent"], round(sum(self.state["key_spent"].values()), 6))
-        self.queue_empty_since: float | None = None
         self.job_settings = self.root / "job-settings.json"
         atomic_write(self.job_settings, json.dumps(JOB_SETTINGS) + "\n")
         write_readme_for_claude(self.root, self.cfg)
+        for side in self.dirs["running"].glob("*.run.json"):
+            if not (self.dirs["running"] / f"{side.name[: -len('.run.json')]}.md").exists():
+                side.unlink(missing_ok=True)
+        # Jobs a crash left behind. Nothing starts until every one of them is counted.
+        self._unrecovered = {f.stem for f in self.dirs["running"].glob("*.md")}
         self._recover_running()
-        # Read after recovery, so a job the last run left running shows here too.
-        for row in read_ledger(self.ledger)[-8:]:
-            try:
-                self.finished.append(Finished(row["id"], row["id"], row["model"], row["result"], float(row["cost_usd"])))
-            except (KeyError, TypeError, ValueError):
-                pass
         for f in self.dirs["tmp"].iterdir():  # raw output left by a crash
             self._remove_raw(f)
         self.save_state()
@@ -1423,24 +1519,29 @@ class Sidecar:
     def _load_state(self) -> dict:
         p = self.root / "state.json"
         raw: object = {}
-        if p.exists():
-            try:
-                raw = json.loads(p.read_text(encoding="utf-8"))
-            except (ValueError, OSError):
-                raw = {}
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            raw = {}  # a file that cannot be read raises instead: saving defaults over it would lose the caps
         if not isinstance(raw, dict):
             raw = {}
-        self.legacy_state = False
         cap = _state_number(raw.get("cap"), None)
         if cap is not None and cap <= 0:
             cap = None
         since = raw.get("count_since")
         key_caps = raw.get("key_caps") if isinstance(raw.get("key_caps"), dict) else {}
         key_spent = raw.get("key_spent") if cap and isinstance(raw.get("key_spent"), dict) else {}
+        charged = raw.get("charged") if isinstance(raw.get("charged"), list) else []
+        pending = raw.get("pending") if isinstance(raw.get("pending"), list) else []
         par = raw.get("parallel")
         if not (isinstance(par, int) and not isinstance(par, bool) and 1 <= par <= MAX_PARALLEL):
             par = DEFAULT_PARALLEL
         return {
+            # Charged runs whose ledger row or usage record is not written yet.
+            "pending": [p for p in pending if isinstance(p, dict)
+                        and (p.get("row") is None or isinstance(p["row"], list) and len(p["row"]) == 6)
+                        and (p.get("usage") is None or isinstance(p["usage"], dict))],
+            "charged": [c for c in charged if isinstance(c, str)],
             "parallel": par,
             "provider": raw.get("provider") if raw.get("provider") in RUNNERS else None,
             "cap": cap,
@@ -1452,9 +1553,27 @@ class Sidecar:
         }
 
     def save_state(self) -> None:
-        keys = ("cap", "count_since", "spent", "parallel", "provider", "key_caps", "key_spent", "unconfirmed")
-        keep = {k: self.state.get(k) for k in keys}
-        atomic_write(self.root / "state.json", json.dumps(keep, indent=2) + "\n")
+        keys = ("cap", "count_since", "spent", "parallel", "provider", "key_caps", "key_spent", "unconfirmed", "charged", "pending")
+        with self._lock:
+            keep = {k: self.state.get(k) for k in keys}
+            atomic_write(self.root / "state.json", json.dumps(keep, indent=2) + "\n")
+            self._unsaved = False
+            self._clear_ended()
+
+    def _clear_ended(self) -> None:
+        """Remove the running/ files of charged runs. Until the charge is saved they are its only
+        lasting record: a restart counts the run again from them."""
+        if self._unsaved:
+            return
+        for job_id, (_, *paths) in list(self._ended.items()):
+            if job_id in self._unwritten:
+                continue  # after a restart they are all that is left to make a report from
+            try:
+                for p in paths:
+                    p.unlink(missing_ok=True)
+                del self._ended[job_id]
+            except OSError:
+                pass  # held open by another program; the next tick tries again
 
     def redact(self, text: str) -> str:
         for k in self._keys:
@@ -1560,74 +1679,133 @@ class Sidecar:
     def log_path(self, job_id: str) -> Path:
         return self.dirs["logs"] / f"{job_id}.jsonl"
 
-    def write_log(self, job_id: str, event: dict) -> None:
-        """Append one already-redacted event to the job's log, with the time."""
+    @staticmethod
+    def _log_line(event: dict) -> str:
         line = json.dumps({"t": round(time.time(), 3), "e": event}, ensure_ascii=False)
         if len(line) > MAX_LOG_LINE:
             cut = {"type": event.get("type", "raw"), "subtype": event.get("subtype"), "text": f"[event cut: {len(line)} characters]", "head": line[: MAX_LOG_LINE // 2]}
             if event.get("type") == "result" and event.get("modelUsage"):
                 cut["modelUsage"] = event["modelUsage"]
+            if event.get("codex_totals"):
+                cut["codex_totals"] = event["codex_totals"]
             line = json.dumps({"t": round(time.time(), 3), "e": cut}, ensure_ascii=False)
+        return line + "\n"
+
+    def _append_log(self, job_id: str, lines: list[str]) -> None:
         with self.log_path(job_id).open("a", encoding="utf-8", newline="\n") as f:
-            f.write(line + "\n")
+            f.writelines(lines)
+
+    def write_log(self, job_id: str, event: dict) -> None:
+        """Append one already-redacted event to the job's log, with the time."""
+        self._append_log(job_id, [self._log_line(event)])
 
     def _sidecar(self, job_id: str) -> Path:
         """Crash-recovery note next to a running job: its session id and first brief."""
         return self.dirs["running"] / f"{job_id}.run.json"
 
     def _recover_running(self) -> None:
-        for side in self.dirs["running"].glob("*.run.json"):
-            if not (self.dirs["running"] / f"{side.name[: -len('.run.json')]}.md").exists():
-                side.unlink(missing_ok=True)
-        for f in sorted(self.dirs["running"].glob("*.md")):
-            side = self._sidecar(f.stem)
-            info: dict = {}
+        for job_id in sorted(self._unrecovered):
+            f = self.dirs["running"] / f"{job_id}.md"
             try:
-                loaded = json.loads(side.read_text(encoding="utf-8"))
-                info = loaded if isinstance(loaded, dict) else {}
-            except (OSError, ValueError):
-                info = {}
-            sid = info.get("session_id") if isinstance(info.get("session_id"), str) and SESSION_RE.match(info.get("session_id") or "") else ""
-            # Charge what its log's tokens show (measured, never estimated).
-            st = replay_log(self.log_path(f.stem))
-            sid = sid or st.session_id
-            cost, priced = st.job_cost()
-            how = "counted from tokens; the log may be incomplete" + ("" if priced else "; a model had no listed price, so the worst-case price was used")
-            body = f.read_text(encoding="utf-8", errors="replace")
-            job = None
+                try:
+                    f.stat()  # not exists(): that also says no when the file cannot be reached
+                except FileNotFoundError:
+                    pass  # someone removed it by hand
+                else:
+                    self._recover_run(f)
+                self._unrecovered.discard(job_id)
+                self._replays.pop(job_id, None)
+            except OSError as e:
+                # Charging what could be read would lose the rest for good.
+                text = f"{job_id}: could not read what this job spent ({type(e).__name__}). No job starts until its files are free"
+                if text not in self._told:
+                    self._told.add(text)
+                    self.log(text)
+
+    def _recover_run(self, f: Path) -> None:
+        """Charge a job that a crash left in running/. Raises OSError, with nothing charged, if a file is held."""
+        side = self._sidecar(f.stem)
+        info: dict = {}
+        try:
+            loaded = json.loads(side.read_text(encoding="utf-8"))
+            info = loaded if isinstance(loaded, dict) else {}
+        except (FileNotFoundError, ValueError):
+            info = {}
+        run_id = info.get("run_id") if isinstance(info.get("run_id"), str) else ""
+        # An older version noted no id. This one stays the same for as long as the file does.
+        run_id = run_id or f"{f.stem}-{f.stat().st_mtime_ns}"
+        charged = run_id in self.state["charged"]
+        if charged and self.report_path(f.stem):  # it had finished; only the cleanup was left
+            self._ended[f.stem] = (run_id, f, side)
+            self._clear_ended()
+            return
+        sid = info.get("session_id") if isinstance(info.get("session_id"), str) and SESSION_RE.match(info.get("session_id") or "") else ""
+        # Charge what its log's tokens show (measured, never estimated).
+        st = self._replays.get(f.stem)
+        if st is None:  # read once, however often a held file makes this try again
+            st = self._replays[f.stem] = replay_log(self.log_path(f.stem), strict=True)
+        sid = sid or st.session_id
+        cost, priced = st.job_cost()
+        how = "counted from tokens; the log may be incomplete" + ("" if priced else "; a model had no listed price, so the worst-case price was used")
+        body = f.read_text(encoding="utf-8", errors="replace")
+        job = None
+        try:
+            job = parse_job(body, f.stem, self.cfg, info.get("provider") or self.default_provider)
+            title, model, effort, lane, brief = job.title, job.model, job.effort, job.lane, (info.get("brief") or job.body)
+        except JobError:
+            title, model, effort, lane, brief = f.stem, "?", "", "", body
+        cwd = info.get("worktree", self.repo)
+        hold = 0.0
+        model, effort = info.get("model", model), info.get("effort", effort)
+        provider = info.get("provider")
+        if provider not in RUNNERS:
+            provider = job.provider if job else ("codex" if model in (*codex.MODELS, *responses.MODELS) else "claude")
+        if provider in ("codex", "openai") and not (st.result or {}).get("modelUsage"):
+            how = "OpenAI usage was unavailable. Charges may be missing"
+            if provider == "openai":
+                hold = _state_number(info.get("reserved"), 0.0)
+        scope = info.get("scope") if isinstance(info.get("scope"), str) else (job.scope() if job else "")
+        if provider == "codex" and st.result and isinstance(st.result.get("codex_totals"), dict) and st.session_id:
+            # Codex counts a whole thread, so a follow-up must subtract this turn too.
+            atomic_write(self.codex_home(f.stem) / f"usage-{st.session_id}.json", json.dumps(st.result["codex_totals"]))
+        # From the log, redacted when written. The raw output may hold a key replaced since.
+        out_tail = "\n\n".join(st.texts)[-4000:]
+        report = (
+            f"---\nid: {f.stem}\ntitle: {title}\nprovider: {provider}\nworktree: {cwd}\nmodel: {model}\neffort: {effort}\nlane: {lane}\nresult: interrupted\n"
+            f"{scope}cost_usd: {cost:.4f} ({how}, Sidecar stopped mid-run)\nsession_id: {sid}\n"
+            f"finished: {datetime.now().isoformat(timespec='seconds')}\n---\n\n## Report\n\n"
+            f"Sidecar stopped while this job ran (crash or window closed). Charged ${cost:.4f} ({how}).\n"
+            "Check the working tree for half-done changes. "
+            + ("Continue picks up the same session.\n\n" if sid else "It has no session id, so Retry starts it over.\n\n")
+            + (f"## Output so far\n\n{out_tail}\n\n" if out_tail.strip() else "")
+            + "## Brief\n\n"
+            + self.redact(str(brief))
+        )
+        finished = self.job_info(f.stem)  # it had ended and lacked only the charge
+        result, duration = "interrupted", 0.0
+        if finished:
+            result = finished["meta"].get("result") or result
+            try:  # the report has the full measure even if the log could not be written
+                reported = _state_number(float(finished["meta"].get("cost_usd", "0").split()[0]), 0.0)
+                cost = reported if reported > cost + 0.0001 else cost  # it is rounded to 4 decimals
+                if reported:
+                    hold = 0.0  # so its usage did arrive
+            except (ValueError, IndexError):
+                pass
             try:
-                job = parse_job(body, f.stem, self.cfg, info.get("provider") or self.default_provider)
-                title, model, effort, lane, brief = job.title, job.model, job.effort, job.lane, (info.get("brief") or job.body)
-            except JobError:
-                title, model, effort, lane, brief = f.stem, "?", "", "", body
-            cwd = info.get("worktree", self.repo)
-            model, effort = info.get("model", model), info.get("effort", effort)
-            provider = info.get("provider")
-            if provider not in RUNNERS:
-                provider = job.provider if job else ("codex" if model in (*codex.MODELS, *responses.MODELS) else "claude")
-            if provider in ("codex", "openai") and not (st.result or {}).get("modelUsage"):
-                how = "OpenAI usage was unavailable. Charges may be missing"
-                if provider == "openai":
-                    self.state["unconfirmed"] += _state_number(info.get("reserved"), 0.0)
-            scope = info.get("scope") if isinstance(info.get("scope"), str) else (job.scope() if job else "")
-            out_tail = self.redact(read_tail(self.dirs["tmp"] / f"{f.stem}.out"))[-4000:]
-            report = (
-                f"---\nid: {f.stem}\ntitle: {title}\nprovider: {provider}\nworktree: {cwd}\nmodel: {model}\neffort: {effort}\nlane: {lane}\nresult: interrupted\n"
-                f"{scope}cost_usd: {cost:.4f} ({how}, Sidecar stopped mid-run)\nsession_id: {sid}\n"
-                f"finished: {datetime.now().isoformat(timespec='seconds')}\n---\n\n## Report\n\n"
-                f"Sidecar stopped while this job ran (crash or window closed). Charged ${cost:.4f} ({how}).\n"
-                "Check the working tree for half-done changes. "
-                + ("Continue picks up the same session.\n\n" if sid else "It has no session id, so Retry starts it over.\n\n")
-                + (f"## Output so far\n\n{out_tail}\n\n" if out_tail.strip() else "")
-                + "## Brief\n\n"
-                + self.redact(str(brief))
-            )
+                duration = _state_number(float(finished["meta"].get("duration_s", 0)), 0.0)
+            except ValueError:
+                pass
+        elif charged:  # only its report was missing
+            self._write_report(f.stem, "failed", self.redact(report))
+            self._ended[f.stem] = (run_id, f, side)
+            self._clear_ended()
+            return
+        else:
             atomic_write(self.dirs["failed"] / f.name, self.redact(report))
-            f.unlink()
-            side.unlink(missing_ok=True)
-            append_ledger(self.ledger, f.stem, model, cost, 0.0, "interrupted")
-            self._add_spend(provider, cost)
-            self.log(f"{f.stem}: left in running/ by an earlier run, moved to failed/, charged ${cost:.2f} ({how})")
+        self.state["unconfirmed"] += hold
+        self._charge(run_id, f.stem, title, provider, model, result, duration, st, cost, priced, how)
+        self.log(f"{f.stem}: left in running/ by an earlier run, {'already finished' if finished else 'moved to failed/'}, charged ${cost:.2f} ({how})")
 
     # ---- money
     @property
@@ -1647,6 +1825,101 @@ class Sidecar:
         provider = key_slot(provider)
         counts[provider] = round(counts[provider] + cost, 6)
 
+    def _charge(self, run_id: str, job_id: str, title: str, provider: str, model: str, result: str,
+                duration: float, live: StreamState, cost: float, priced: bool, note: str) -> None:
+        """Count a run's cost toward the caps, then list it in the ledger and the usage file. The
+        count and the run id are saved in one write, so a crash neither loses nor repeats a charge.
+        The run's files leave running/ once that write succeeds.
+        Never raises: a ledger that another program holds open must not hide spend from the caps."""
+        now = datetime.now().isoformat(timespec="microseconds")
+        usage = {"time": now, "id": job_id, "title": self.redact(title), "provider": provider, "model": model,
+                 "cost": round(cost, 6), "priced": priced, "cost_source": "counted" if priced else "worst_case", "cost_note": note,
+                 "result": result, "tokens": live.tokens(), "agents": live.agent_rows(), "duration_s": round(duration, 1)}
+        with self._lock:
+            self._add_spend(provider, cost)
+            self.state["pending"].append({"row": [job_id, model, cost, duration, result, now], "usage": usage})
+            self._ended[job_id] = (run_id, self.dirs["running"] / f"{job_id}.md", self._sidecar(job_id))
+            charged = [*self.state["charged"], run_id]
+            if not self._unrecovered:  # else a file still to be checked may need an older id
+                needed = {e[0] for e in self._ended.values()}
+                charged = [c for c in charged[:-CHARGED_KEPT] if c in needed] + charged[-CHARGED_KEPT:]
+            self.state["charged"] = charged
+            self._unsaved = True
+            try:
+                self.save_state()
+            except OSError as e:
+                self.log(f"{job_id}: could not save the spend count ({type(e).__name__}); trying again every second")
+                return
+            if not self._write_records():
+                self.log(f"{job_id}: ledger.csv or usage.jsonl is in use or not writable. The cost counts toward the cap; its record is added when the file is free")
+
+    def _write_records(self) -> bool:
+        """Write the ledger rows and usage records still owed. They wait in state.json until then."""
+        pending = self.state["pending"]
+        if not pending:
+            return True
+        if self._unsaved:
+            return False  # a restart would count the run again and list it twice
+        if self._unchecked:
+            try:
+                self._skip_written_records()
+            except OSError:
+                return False
+            self._unchecked = False
+        ok, wrote = True, False
+        before = self._record_sizes()
+        for p in pending:
+            try:
+                if p.get("row"):
+                    append_ledger(self.ledger, *p["row"])
+                    p["row"], wrote = None, True
+                if p.get("usage"):
+                    _end_line(self.usage_file)
+                    with self.usage_file.open("a", encoding="utf-8", newline="\n") as f:
+                        f.write(json.dumps(p["usage"]) + "\n")
+                    p["usage"], wrote = None, True
+            except OSError:
+                ok = False
+        if not ok and self._record_sizes() != before:
+            self._unchecked = True  # a write that failed may still have landed: look before adding it again
+        self.state["pending"] = [p for p in pending if p.get("row") or p.get("usage")]
+        if wrote:
+            try:
+                self.save_state()
+            except OSError:
+                pass  # a restart finds them already written
+        return ok
+
+    def _record_sizes(self) -> list[int]:
+        sizes = []
+        for p in (self.ledger, self.usage_file):
+            try:
+                sizes.append(p.stat().st_size)
+            except OSError:
+                sizes.append(0)
+        return sizes
+
+    def _skip_written_records(self) -> None:
+        """After a crash between writing a record and saving that it was written. Raises OSError
+        while a file cannot be read: appending without this check could list a run twice."""
+        rows = {(r.get("time"), r.get("id")) for r in read_ledger(self.ledger)}
+        used = set()
+        try:
+            lines = self.usage_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        except FileNotFoundError:
+            lines = []
+        for line in lines:
+            try:
+                u = json.loads(line)
+                used.add((u["time"], u["id"]))
+            except (ValueError, KeyError, TypeError):
+                continue
+        for p in self.state["pending"]:
+            if p.get("row") and (p["row"][5], p["row"][0]) in rows:
+                p["row"] = None
+            if p.get("usage") and (p["usage"].get("time"), p["usage"].get("id")) in used:
+                p["usage"] = None
+
     def live_cost(self, provider: str | None = None) -> float:
         """What the running jobs have spent so far (not yet in self.spent)."""
         return sum(self.run_cost(r)[0] for r in self.running.values()
@@ -1665,6 +1938,24 @@ class Sidecar:
         return hold + sum(max(0, r.reserved - self.run_cost(r)[0]) for r in self.running.values()
                    if r.reserved and not r.charged and (provider is None or key_slot(r.job.provider) == key_slot(provider)))
 
+    def _room(self, provider: str) -> tuple[float, float]:
+        """(left in the project, left on the key) after measured spend and reservations. Each running
+        job is read once: its cost can move from reserved to measured between two reads."""
+        slot = key_slot(provider)
+        cap, key_cap = self.state["cap"], self.state["key_caps"][slot]
+        project = (cap or 0.0) - self.spent - self.state["unconfirmed"]
+        key = math.inf if key_cap is None else key_cap - self.state["key_spent"][slot]
+        if slot == "codex":
+            key -= self.state["unconfirmed"]
+        for r in self.running.values():
+            if r.charged:
+                continue
+            held = max(r.reserved, self.run_cost(r)[0])
+            project -= held
+            if key_slot(r.job.provider) == slot:
+                key -= held
+        return round(project, 6), round(key, 6)
+
     def budget_wait(self, job: Job) -> str:
         # Protect direct snapshots against declared writers in the same checkout.
         for run in self.running.values():
@@ -1672,7 +1963,7 @@ class Sidecar:
             if "openai" not in (job.provider, other.provider) or run.cwd != self.worktree(job.provider):
                 continue
             for writer, reader in ((job, other), (other, job)):
-                writes = {Path(p).as_posix().casefold() for p in writer.outputs}
+                writes = {Path(p).as_posix().casefold() for p in (*writer.outputs, *writer.retry_outputs)}
                 if writes.intersection(Path(p).as_posix().casefold() for p in (*reader.inputs, *reader.outputs)):
                     return "Waiting for another job using the same files."
         slot = key_slot(job.provider)
@@ -1683,7 +1974,8 @@ class Sidecar:
             return "Waiting for OpenAI usage from the current job."
         if slot == "claude" and self.state["key_caps"][slot] is not None and same:
             return "Waiting for the current Claude key budget to settle."
-        if self.reserved() and (self.headroom() - self.reserved() < 0.01 or self.key_room(slot) - self.reserved(slot) < 0.01):
+        project, key = self._room(slot)
+        if self.reserved() and (project < MIN_JOB_BUDGET or key < 0.01):
             if self.state["unconfirmed"] and not self.running:
                 return "Missing OpenAI usage is holding funds. Review the reservation in Settings."
             return "Waiting for reserved API spend to settle."
@@ -1692,7 +1984,7 @@ class Sidecar:
     def headroom(self) -> float:
         if self.state["cap"] is None:
             return 0.0  # no cap typed yet: nothing may start
-        return float(self.state["cap"]) - self.spent - self.live_cost()
+        return round(float(self.state["cap"]) - self.spent - self.live_cost(), 6)
 
     def _cap_check(self) -> None:
         """Stop all jobs at the project limit, or just the jobs using an exhausted key."""
@@ -1702,8 +1994,10 @@ class Sidecar:
             return
         victims = []
         with self._lock:
-            self.cap_reached = self.spent + self.live_cost() >= float(cap)
-            exhausted = {p for p in PROVIDERS if self.key_room(p) <= 0}
+            # Missing OpenAI usage may be real spend, so it limits every running job as well.
+            lost = self.state["unconfirmed"]
+            self.cap_reached = self.headroom() <= lost
+            exhausted = {p for p in PROVIDERS if self.key_room(p) <= (lost if p == "codex" else 0)}
             for run in self.running.values():
                 below_hold = run.reserved and (self.reserved() > self.headroom() + 1e-6 or
                     self.reserved(run.job.provider) > self.key_room(run.job.provider) + 1e-6)
@@ -1727,15 +2021,21 @@ class Sidecar:
             return "Waiting for you to click Start."
         if all(self.provider_block(p) for p in PROVIDERS):
             return "Replace the refused API key in Settings."
+        if self._unrecovered:
+            return self.recovery_block()
         if self.paused:
             return "Paused."
-        if self.stopping:
-            return "Stopping after the running jobs."
         if self.cap_reached:
-            return "Spend cap reached. Running jobs were stopped and no new jobs start until you raise the cap."
+            return f"The spend cap is reached, or less than ${MIN_JOB_BUDGET:.0f} is left under it. No new jobs start until you raise it."
         if self.waiting_room:
             return f"Waiting: less than ${MIN_JOB_BUDGET:.0f} is left under the cap while jobs run. The next job starts if one ends cheaper, or when you raise the cap."
         return ""
+
+    def recovery_block(self) -> str:
+        if not self._unrecovered:
+            return ""
+        return (f"No job starts until Sidecar can read what an earlier job spent ({', '.join(sorted(self._unrecovered))}). "
+                "Another program holds its files.")
 
     # ---- queue
     def queue_error(self) -> str:
@@ -1771,24 +2071,33 @@ class Sidecar:
 
     def tick(self) -> None:
         self._collect()
+        self._cap_check()  # before anything that reads or writes other files, which may fail
+        for job_id, (dest, text) in list(self._unwritten.items()):
+            try:
+                atomic_write(dest, text)
+                del self._unwritten[job_id]
+            except OSError:
+                pass
+        if self._unrecovered:
+            self._recover_running()
+        if self._unsaved:
+            try:
+                self.save_state()
+            except OSError:
+                pass
+        elif self._ended:
+            self._clear_ended()
+        self._write_records()
         cap = self.state["cap"]
-        self._cap_check()
         self.waiting_room = False
         self.worktree_errors.clear()
-        if cap is not None and self.has_key() and self.started and not (self.paused or self.stopping or self.cap_reached):
+        if cap is not None and self.has_key() and self.started and not (self._unrecovered or self.paused or self.cap_reached):
             for f in self.queued_files():
                 try:
                     if not self._consider(f):
                         break
                 except Exception as e:
                     self.log(f"{f.stem}: skipped this tick ({type(e).__name__}: {e})")
-        empty = not self.queued_files()
-        if empty and self.queue_empty_since is None:
-            self.queue_empty_since = self.clock()
-        elif not empty:
-            self.queue_empty_since = None
-        self.auto_check()
-
     def worktree(self, provider: str) -> Path:
         return self.cfg.worktrees.get(provider, self.repo)
 
@@ -1799,8 +2108,11 @@ class Sidecar:
 
     def _consider(self, f: Path) -> bool:
         """Start f if it may start. False means: start nothing more this tick."""
-        if f.stem in self.running or (self.dirs["running"] / f.name).exists():
-            return True  # same id still running: leave this one queued
+        if f.stem in self.running or f.stem in self._ended or (self.dirs["running"] / f.name).exists():
+            return True  # same id still running, or its charge is not saved yet: leave this one queued
+        if not SESSION_RE.match(f.stem):  # the page could not open, stop or continue it
+            self._reject(f, "the file name must be 1 to 120 letters, digits, - or _ before .md")
+            return True
         try:
             text = f.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -1818,7 +2130,7 @@ class Sidecar:
             return True
         # Re-checked before every start: the cap minus what is spent and what the jobs already
         # running have cost so far.
-        room = self.headroom() - self.state["unconfirmed"]
+        room = round(self.headroom() - self.state["unconfirmed"], 6)
         if room < MIN_JOB_BUDGET:
             # Less than the minimum left under the cap: nothing more starts. With jobs running
             # that is a wait (they may end cheaper than the rest); with none it is the cap.
@@ -1831,7 +2143,7 @@ class Sidecar:
         # CLI accepts cents, so never round up a sub-cent remainder.
         if self.budget_wait(job):
             return True
-        room = min(self.headroom() - self.reserved(), self.key_room(job.provider) - self.reserved(job.provider))
+        room = min(self._room(job.provider))
         if room < 0.01 or self.worktree_block(job):
             return True
         if job.provider in self.cfg.worktrees:
@@ -1849,48 +2161,72 @@ class Sidecar:
     def _reject(self, f: Path, why: str) -> None:
         text = f.read_text(encoding="utf-8", errors="replace")
         reason = _short(self.redact(why), 460)
-        report = f"---\nid: {f.stem}\nresult: rejected\nreason: Bad job file: {reason}\ncost_usd: 0\n---\n\n## File\n\n{self.redact(text)}"
-        atomic_write(self.dirs["failed"] / f.name, self.redact(report))
+        # An id the page can open, and never one whose finished report this would replace.
+        base = re.sub(r"[^A-Za-z0-9_-]+", "-", f.stem).strip("-")[:100] or "job"
+        name = self.redact(quote(f.name))
+        job_id, n = base, 1
+
+        def taken() -> bool:
+            queued = self.dirs["queue"] / f"{job_id}.md"
+            if job_id in self.running or job_id in self._ended or (queued != f and queued.exists()):
+                return True
+            old = self.job_info(job_id)
+            # Only the same file's own rejection may be replaced: "a b.md" and "a.b.md" share an id.
+            return bool(old) and (old["meta"].get("result") != "rejected" or old["meta"].get("file") != name)
+
+        while taken():
+            n += 1
+            job_id = f"{base}-{n}"
+        report = f"---\nid: {job_id}\ntitle: {_short(f.stem)}\nfile: {name}\nresult: rejected\nreason: Bad job file: {reason}\ncost_usd: 0\n---\n\n## File\n\n{text}"
+        atomic_write(self.dirs["failed"] / f"{job_id}.md", self.redact(report))
         f.unlink()
         self.log(f"{f.stem}: rejected ({why})")
 
-    def _save_run(self, job: Job, sid: str, brief: str, reserved: float = 0.0) -> None:
-        data = {"session_id": sid, "brief": self.redact(brief), "provider": job.provider, "worktree": str(self.worktree(job.provider)),
+    def _archive_reports(self, job_id: str) -> str:
+        """Move this job's earlier reports to history/. Returns the newest one's path, or ''."""
+        moved = ""
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        for folder in ("failed", "done"):
+            old = self.dirs[folder] / f"{job_id}.md"
+            if old.exists():
+                moved = str(self.dirs["history"] / f"{job_id}-{stamp}-{folder}.md")
+                os.replace(old, moved)
+        return moved
+
+    def _save_run(self, run_id: str, job: Job, sid: str, brief: str, reserved: float = 0.0) -> None:
+        data = {"run_id": run_id, "session_id": sid, "brief": self.redact(brief), "provider": job.provider, "worktree": str(self.worktree(job.provider)),
                 "model": job.model, "effort": job.effort, "scope": self.redact(job.scope()), "reserved": reserved}
         atomic_write(self._sidecar(job.id), json.dumps(data) + "\n")
 
     def _start(self, f: Path, job: Job, room: float) -> None:
         side = self._sidecar(job.id)
-        brief, history = job.body, ""
-        old = self.report_path(job.id)
+        brief = job.body
         if job.resume:
             brief = self.original_brief(job.id).strip() or job.body
-        if old:  # a continuation or retry of a finished job: keep the earlier report in history/
-            history = str(self.dirs["history"] / f"{job.id}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.md")
-            os.replace(old, history)
-        if not job.resume:
-            atomic_write(self._brief_path(job.id), self.redact(job.body))
-        self._save_run(job, job.resume, brief)
+        # First, and it must succeed: crash recovery counts this run's cost from this line on.
+        again = self.report_path(job.id)
+        text = (f"{CONTINUED} {job.provider} session. Your message:\n{job.body.strip()}" if job.resume
+                else "Started over from the brief." if again else "Job started.")
+        log = self.log_path(job.id)
+        _end_line(log)  # a crash may have cut the last run's line short
+        size = log.stat().st_size if log.exists() else 0
+        self.write_log(job.id, {"type": "sidecar", "run_start": True, "text": self.redact(text)})
         try:
+            history = self._archive_reports(job.id)  # a continuation or retry of a finished job
+            if not job.resume:
+                atomic_write(self._brief_path(job.id), self.redact(job.body))
+            run_id = uuid.uuid4().hex
+            self._save_run(run_id, job, job.resume, brief)
             path = move_job(f, self.dirs["running"])
-        except OSError:
+        except OSError:  # nothing started: the next tick tries again, so leave no start in the log
+            os.truncate(log, size)
             side.unlink(missing_ok=True)
             raise
-        run = Run(job=job, path=path, cwd=self.worktree(job.provider), started=time.time(), room=room, key=self.key_for(job.provider), brief=brief, history=history)
+        run = Run(job=job, path=path, cwd=self.worktree(job.provider), started=time.time(), run_id=run_id, room=room, key=self.key_for(job.provider), brief=brief, history=history)
         if job.provider == "openai":
             run.request = responses.Request()
             run.reserved = room  # narrowed by payload() before the network call
-        else:
-            # Direct edits validate actual contents and protected paths before writing.
-            run.outputs_mtime = {p: _mtime(run.cwd / p) for p in job.outputs}
         run.live.session_id = job.resume
-        try:
-            if job.resume:
-                self.write_log(job.id, {"type": "sidecar", "run_start": True, "text": self.redact(f"Continued the same {job.provider} session. Your message:\n{job.body.strip()}")})
-            else:
-                self.write_log(job.id, {"type": "sidecar", "run_start": True, "text": "Started over from the brief." if history else "Job started.", "brief": self.redact(job.body)})
-        except OSError:
-            pass
         run.thread = threading.Thread(target=self._run, args=(run,), daemon=True)
         self.running[job.id] = run
         run.thread.start()
@@ -1925,6 +2261,8 @@ class Sidecar:
                 jobobj.close()
             except Exception:
                 pass
+        elif os.name != "nt" and run.proc:
+            kill_tree(run.proc)  # its process group may outlive it
 
     def _remove_raw(self, path: Path) -> None:
         for _ in range(50):  # a killed process can hold the file for a moment
@@ -1942,67 +2280,82 @@ class Sidecar:
             self.log(f"could not delete or empty {path}")
 
     def _pump(self, run: Run, reader: "LineReader", final: bool = False) -> None:
-        """Read the job's new stdout lines: redact each whole line first, then log and parse it."""
-        for raw_line in reader.read(final):
-            text = self.redact(raw_line.decode("utf-8", errors="replace").rstrip("\r"))
-            if not text.strip():
-                continue
+        """Read the job's new stdout lines: redact each whole line first, then parse and log it.
+        The log is written once per read, not once per event."""
+        lines: list[str] = []
+
+        def flush() -> None:
             try:
-                ev = json.loads(text)
-                if "\\u" in text:
-                    # A JSON escape can hide a credential until after decoding.
-                    ev = json.loads(self.redact(json.dumps(ev, ensure_ascii=False)))
-            except ValueError:
-                ev = None
-            if not isinstance(ev, dict):
-                ev = {"type": "raw", "text": text[:MAX_LOG_LINE]}
-            if run.job.provider == "codex":
-                if ev.get("type") == "thread.started":
-                    thread = ev.get("thread_id")
-                    if isinstance(thread, str) and SESSION_RE.fullmatch(thread) and not thread.startswith("-"):
-                        run.codex_thread = thread
-                same_thread = bool(run.codex_thread) and (not run.job.resume or run.job.resume == run.codex_thread)
-                ev = codex.event(ev, run.job.model, run.codex_message, run.previous_usage if same_thread else {})
-                if ev is None:
-                    continue
-                if ev.get("codex_totals") and not same_thread:
-                    # Keep reported spend, but never assign another thread's baseline to this one.
-                    ev.pop("codex_totals")
-                    ev.update(is_error=True, result="Codex did not confirm the expected session ID.")
-                if ev["type"] == "assistant":
-                    for block in ev["message"]["content"]:
-                        if block["type"] == "text":
-                            run.codex_message = block["text"]
-            if ev.get("type") == "stream_event":
-                # --include-partial-messages: keep only the usage of message_start / message_delta,
-                # cut down, so the log stays about the size it was. Text and tool deltas are dropped.
-                se = ev.get("event") if isinstance(ev.get("event"), dict) else {}
-                if se.get("type") == "message_start" and isinstance(se.get("message"), dict):
-                    m = se["message"]
-                    small = {"type": "message_start", "message": {"id": m.get("id"), "model": m.get("model"), "usage": m.get("usage")}}
-                elif se.get("type") == "message_delta":
-                    small = {"type": "message_delta", "usage": se.get("usage")}
-                else:
-                    continue
-                ev = {"type": "stream_event", "event": small, "parent_tool_use_id": ev.get("parent_tool_use_id"), "session_id": ev.get("session_id")}
-            sid = ev.get("session_id")
-            if not run.live.session_id and isinstance(sid, str) and SESSION_RE.fullmatch(sid) and not sid.startswith("-"):
-                # On disk before feed() makes it live, so whoever sees the live id (a stop, the
-                # page, a crash restart) finds the same id in the sidecar.
-                try:
-                    self._save_run(run.job, sid, run.brief)
-                except OSError:
-                    pass
-            new = run.live.feed(ev, time.time())
-            try:
-                self.write_log(run.job.id, ev)
+                self._append_log(run.job.id, lines)
             except OSError:
                 pass
-            if run.job.provider == "codex" and "codex_totals" in ev and run.live.session_id:
-                path = self.codex_home(run.job.id) / f"usage-{run.live.session_id}.json"
-                atomic_write(path, json.dumps(ev["codex_totals"]))
-            for s in new:
-                self.note(run.job.id, run.job.title, s)
+            lines.clear()
+
+        try:
+            for raw_line in reader.read(final):
+                self._pump_line(run, raw_line, lines, flush)
+        finally:
+            if lines:
+                flush()
+
+    def _pump_line(self, run: Run, raw_line: bytes, lines: list[str], flush) -> None:
+        text = self.redact(raw_line.decode("utf-8", errors="replace").rstrip("\r"))
+        if not text.strip():
+            return
+        try:
+            ev = json.loads(text)
+            if "\\u" in text:
+                # A JSON escape can hide a credential until after decoding.
+                ev = json.loads(self.redact(json.dumps(ev, ensure_ascii=False)))
+        except ValueError:
+            ev = None
+        if not isinstance(ev, dict):
+            ev = {"type": "raw", "text": text[:MAX_LOG_LINE]}
+        if run.job.provider == "codex":
+            if ev.get("type") == "thread.started":
+                thread = ev.get("thread_id")
+                if isinstance(thread, str) and SESSION_RE.fullmatch(thread) and not thread.startswith("-"):
+                    run.codex_thread = thread
+            same_thread = bool(run.codex_thread) and (not run.job.resume or run.job.resume == run.codex_thread)
+            ev = codex.event(ev, run.job.model, run.codex_message, run.previous_usage if same_thread else {})
+            if ev is None:
+                return
+            if ev.get("codex_totals") and not same_thread:
+                # Keep reported spend, but never assign another thread's baseline to this one.
+                ev.pop("codex_totals")
+                ev.update(is_error=True, result="Codex did not confirm the expected session ID.")
+            if ev["type"] == "assistant":
+                for block in ev["message"]["content"]:
+                    if block["type"] == "text":
+                        run.codex_message = block["text"]
+        if ev.get("type") == "stream_event":
+            # --include-partial-messages: keep only the usage of message_start / message_delta,
+            # cut down, so the log stays about the size it was. Text and tool deltas are dropped.
+            se = ev.get("event") if isinstance(ev.get("event"), dict) else {}
+            if se.get("type") == "message_start" and isinstance(se.get("message"), dict):
+                m = se["message"]
+                small = {"type": "message_start", "message": {"id": m.get("id"), "model": m.get("model"), "usage": m.get("usage")}}
+            elif se.get("type") == "message_delta":
+                small = {"type": "message_delta", "usage": se.get("usage")}
+            else:
+                return
+            ev = {"type": "stream_event", "event": small, "parent_tool_use_id": ev.get("parent_tool_use_id"), "session_id": ev.get("session_id")}
+        sid = ev.get("session_id")
+        if not run.live.session_id and isinstance(sid, str) and SESSION_RE.fullmatch(sid) and not sid.startswith("-"):
+            # On disk before feed() makes it live, so whoever sees the live id (a stop, the
+            # page, a crash restart) finds the same id in the sidecar.
+            try:
+                self._save_run(run.run_id, run.job, sid, run.brief)
+            except OSError:
+                pass
+        new = run.live.feed(ev, time.time())
+        lines.append(self._log_line(ev))
+        if run.job.provider == "codex" and "codex_totals" in ev and run.live.session_id:
+            flush()  # the log must hold this usage before the baseline for the next turn moves
+            path = self.codex_home(run.job.id) / f"usage-{run.live.session_id}.json"
+            atomic_write(path, json.dumps(ev["codex_totals"]))
+        for s in new:
+            self.note(run.job.id, run.job.title, s)
 
     def codex_home(self, job_id: str) -> Path:
         return self.root.resolve() / "codex" / hashlib.sha256(job_id.encode()).hexdigest()[:16]
@@ -2025,10 +2378,11 @@ class Sidecar:
         try:
             check()
             files = responses.read_files(run, self.cfg.locked_paths, self.redact)
+            responses.check_drive(run, self.dirs["tmp"])
             rules = JOB_RULES + "\n" + self.cfg.rules
             body, bound = responses.payload(job, files, rules, PRICES[job.model], run.room, self.redact)
             run.reserved = bound
-            self._save_run(job, "", run.brief, bound)
+            self._save_run(run.run_id, job, "", run.brief, bound)
             self.note(job.id, job.title, f"OpenAI API request with {len(files)} scoped files")
             check()
             run.launched = True
@@ -2078,6 +2432,20 @@ class Sidecar:
             run.live.feed(result, time.time())
             self.write_log(job.id, result)
 
+    def _output_prints(self, run: Run) -> dict:
+        """The job's declared outputs. A link out of the checkout or into .sidecar/ is never opened."""
+        prints, base = {}, run.cwd.resolve()
+        for name in run.job.outputs:
+            p = run.cwd / name
+            try:
+                real = p.resolve()
+                ours = real.is_relative_to(base) and not real.is_relative_to(self.root.resolve())
+                ours = ours and STATE_DIR_NAME not in (part.lower() for part in real.parts)  # another checkout's
+            except (OSError, RuntimeError):  # a loop of links
+                ours = False
+            prints[name] = _fingerprint(p) if ours else _fingerprint(p, contents=False)
+        return prints
+
     def _run(self, run: Run) -> None:
         if run.job.provider == "openai":
             self._run_openai(run)
@@ -2107,6 +2475,11 @@ class Sidecar:
             env = child_env(run.key, job.provider, home)
             raw["in"].write_bytes((job.body + job_rules(self.cfg, job.provider)).encode("utf-8"))
             extra = {} if os.name == "nt" else {"start_new_session": True}
+            # Here, not in the scheduler: a large output takes a while to read.
+            run.outputs_before = self._output_prints(run)
+            if run.killed:  # stopped while preparing: nothing was launched or spent
+                run.outcome = "killed"
+                return
             with raw["in"].open("rb") as fin, raw["out"].open("wb") as fout, raw["err"].open("wb") as ferr:
                 try:
                     proc = subprocess.Popen(cmd, stdin=fin, stdout=fout, stderr=ferr, cwd=run.cwd, env=env, **extra)
@@ -2119,7 +2492,7 @@ class Sidecar:
             if run.killed:  # stopped before the child existed
                 self._kill_run(run)
             reader = LineReader(raw["out"], self._keys)
-            deadline = time.time() + run.job.timeout_min * 60
+            deadline = time.monotonic() + run.job.timeout_min * 60
             while True:
                 try:
                     proc.wait(timeout=0.25)
@@ -2127,7 +2500,7 @@ class Sidecar:
                     break
                 except subprocess.TimeoutExpired:
                     self._pump(run, reader)
-                    if time.time() < deadline:
+                    if time.monotonic() < deadline:
                         continue
                     self._kill_run(run)
                     run.outcome = "killed" if run.killed else "timeout"
@@ -2149,6 +2522,8 @@ class Sidecar:
                     self._pump(run, reader or LineReader(raw["out"], self._keys), final=True)
             except Exception as e:
                 self.log(f"{run.job.id}: could not read the last events ({type(e).__name__})")
+            if run.outcome == "exit" and run.returncode == 0:
+                run.outputs_after = self._output_prints(run)
             try:
                 run.stdout = self.redact(read_tail(raw["out"]))
                 run.stderr = self.redact(read_tail(raw["err"])) + (("\n" + run.stderr) if run.stderr else "")
@@ -2203,7 +2578,6 @@ class Sidecar:
             cost, priced = 0.0, True  # key refused, or the program never started
         else:
             cost, priced = run.live.job_cost()
-        cost_source = "counted" if priced else "worst_case"
         cost_note = "counted from tokens" if priced else "counted from tokens; a model had no listed price, so the worst-case price was used"
         if job.provider in ("codex", "openai") and run.launched and not auth and not (data or {}).get("modelUsage"):
             cost_note = ("Codex" if job.provider == "codex" else "OpenAI") + " did not report usage. This turn may have incurred uncounted charges"
@@ -2212,8 +2586,12 @@ class Sidecar:
             if run.live.refused_edits:
                 not_done = f"file changes were refused ({', '.join(sorted(set(run.live.refused_edits)))})"
             else:
-                unchanged = [p for p, m in run.outputs_mtime.items() if _mtime(run.cwd / p) == m]
-                if unchanged:
+                after = {p: run.outputs_after.get(p, UNREADABLE) for p in run.outputs_before}
+                unknown = [p for p, before in run.outputs_before.items() if UNREADABLE in (before, after[p])]
+                unchanged = [p for p, before in run.outputs_before.items() if _same_print(before, after[p])]
+                if unknown:
+                    not_done = "these files it was to change could not be read to check them: " + ", ".join(unknown)
+                elif unchanged:
                     not_done = "these files it was to change are unchanged: " + ", ".join(unchanged)
                 elif NOT_DONE_RE.match(text):
                     not_done = "the runner reported incomplete work"
@@ -2244,7 +2622,6 @@ class Sidecar:
             reason += f": {not_done}"
         passed = result == "pass"
         tokens = run.live.tokens()
-        agents = run.live.agent_rows()
         lines = [
             "---",
             f"id: {job.id}",
@@ -2279,37 +2656,32 @@ class Sidecar:
         if job.resume:
             lines += ["## Your message", "", job.body.strip(), ""]
         lines += ["## Brief", "", (run.brief or job.body).strip(), ""]
-        dest = self.dirs["done" if passed else "failed"] / f"{job.id}.md"
-        atomic_write(dest, self.redact(redact("\n".join(lines), key)))
-        with self._lock:
-            append_ledger(self.ledger, job.id, job.model, cost, duration, result)
-            run.charged = True
-            self._add_spend(job.provider, cost)
-            self.save_state()
-        try:
-            with self.usage_file.open("a", encoding="utf-8", newline="\n") as f:
-                rec = {"time": datetime.now().isoformat(timespec="microseconds"), "id": job.id, "title": self.redact(job.title), "provider": job.provider, "model": job.model}
-                rec.update({"cost": round(cost, 6), "priced": priced, "cost_source": cost_source, "cost_note": cost_note, "result": result, "tokens": tokens, "agents": agents, "duration_s": round(duration, 1)})
-                f.write(json.dumps(rec) + "\n")
-        except OSError:
-            pass
+        self._write_report(job.id, "done" if passed else "failed", self.redact(redact("\n".join(lines), key)))
+        run.charged = True
+        self._charge(run.run_id, job.id, job.title, job.provider, job.model, result, duration, run.live, cost, priced, cost_note)
         try:
             self.write_log(job.id, {"type": "sidecar", "text": f"{reason}. Charged ${cost:.4f}" + (f" ({cost_note})" if cost_note else "") + "."})
         except OSError:
             pass
-        for p in (run.path, self._sidecar(job.id)):
-            p.unlink(missing_ok=True)
-        self.finished.append(Finished(job.id, job.title, job.model, result, cost))
-        self.finished = self.finished[-8:]
         self.note(job.id, job.title, f"{reason}. Charged ${cost:.2f}" + (f" ({cost_note})" if cost_note else ""))
         self.log(f"{job.id}: {result}, ${cost:.2f}, {duration:.0f}s")
-        self._send_held(job, sid, result)
         if auth and run.key == self.key_for(job.provider):
             self.refused.add(key_slot(job.provider))
             self.log(f"{job.id}: {self.provider_block(job.provider)}")
 
+    def _write_report(self, job_id: str, folder: str, text: str) -> None:
+        """Never raises: a full disk must not hide what the job spent. The next ticks try again."""
+        dest = self.dirs[folder] / f"{job_id}.md"
+        try:
+            atomic_write(dest, text)
+        except OSError as e:
+            self._unwritten[job_id] = (dest, text)
+            self.log(f"{job_id}: could not write its report ({type(e).__name__}); trying again every second")
+
     def _finish_fallback(self, run: Run) -> None:
-        """_finish crashed: charge what it spent (if not yet charged) and move the job out of running/."""
+        """_finish crashed: charge what it spent and move the job out of running/."""
+        if run.charged:
+            return  # the report and the charge are in; only a note about them failed
         job = run.job
         cost, how = self.run_cost(run)
         note = "counted from tokens" if how == "counted" else "counted from tokens at the worst-case price"
@@ -2324,24 +2696,10 @@ class Sidecar:
             + "\n\n## Brief\n\n"
             + (run.brief or job.body)
         )
-        atomic_write(self.dirs["failed"] / f"{job.id}.md", self.redact(report))
-        for p in (run.path, self._sidecar(job.id)):
-            p.unlink(missing_ok=True)
-        if not run.charged:
-            with self._lock:
-                append_ledger(self.ledger, job.id, job.model, cost, time.time() - run.started, "error")
-                run.charged = True
-                self._add_spend(job.provider, cost)
-                self.save_state()
-        self.finished.append(Finished(job.id, job.title, job.model, "error", cost))
-        self.finished = self.finished[-8:]
-
-    def auto_check(self) -> None:
-        """Auto work is gone from Sidecar: jobs come only from files written into the queue."""
-        return
-
-    def auto_idle_reason(self) -> str:
-        return ""
+        self._write_report(job.id, "failed", self.redact(report))
+        run.charged = True
+        self._charge(run.run_id, job.id, job.title, job.provider, job.model, "error", time.time() - run.started,
+                     run.live, cost, how == "counted", note)
 
     # ---- quit
     def kill_all(self) -> None:
@@ -2353,7 +2711,7 @@ class Sidecar:
                 run.thread.join(timeout=KILL_WAIT_S)
         self._collect()
 
-    # ---- one job: stop, retry, continue, message
+    # ---- one job: stop, retry, continue
     def stop_job(self, job_id: str) -> bool:
         """Kill one running job. It is labelled 'stopped by you'."""
         run = self.running.get(job_id)
@@ -2392,12 +2750,7 @@ class Sidecar:
             return None
         meta, sections = split_report(p.read_text(encoding="utf-8", errors="replace"))
         meta["folder"] = p.parent.name
-        st = replay_log(self.log_path(p.stem))
-        agents = st.agent_rows()
-        for a in agents:
-            if a.get("cost") is not None:
-                a["cost"] = round(a["cost"], 4)
-        return {"meta": meta, "sections": sections, "path": p, "agents": agents, "tokens": st.tokens()}
+        return {"meta": meta, "sections": sections, "path": p}
 
     def _queue_text(self, job_id: str, meta: dict, body: str, resume: str = "") -> Path:
         if error := self.queue_error():
@@ -2414,8 +2767,8 @@ class Sidecar:
             lines.append(f"resume: {resume}")
         if meta.get("inputs"):
             lines.append(f"inputs: {meta['inputs']}")
-        if not resume and meta.get("outputs"):
-            lines.append(f"outputs: {meta['outputs']}")
+        if meta.get("outputs"):  # a follow-up may change other files, so its own are not checked
+            lines.append(f"{'retry_outputs' if resume else 'outputs'}: {meta['outputs']}")
         if meta.get("timeout_min"):
             lines.append(f"timeout_min: {meta['timeout_min']}")
         lines += ["---", body.rstrip() + "\n"]
@@ -2427,7 +2780,7 @@ class Sidecar:
         meta = {"model": m.get("model", ""), "effort": m.get("effort", ""), "lane": m.get("lane", ""), "title": m.get("title", "")}
         meta["worktree"] = m.get("worktree")
         meta["timeout_min"] = m.get("timeout_min")
-        meta["outputs"] = m.get("outputs")
+        meta["outputs"] = m.get("retry_outputs") or m.get("outputs")
         meta["inputs"] = m.get("inputs")
         provider = meta["provider"] = m.get("provider", "claude")
         if (provider not in RUNNERS or meta["model"] not in PROVIDER_MODELS[provider]
@@ -2460,65 +2813,11 @@ class Sidecar:
         self._queue_text(job_id, self._job_meta(info), message, resume=sid)
         self.note(job_id, info["meta"].get("title", ""), "Will carry on in the same conversation: " + _short(message, 120))
 
-    def _held_path(self, job_id: str) -> Path:
-        return self.dirs["held"] / f"{job_id}.json"
-
-    def held(self, job_id: str) -> list[str]:
-        try:
-            v = json.loads(self._held_path(job_id).read_text(encoding="utf-8"))
-            return [str(x) for x in v] if isinstance(v, list) else []
-        except (OSError, ValueError):
-            return []
-
-    def message_job(self, job_id: str, text: str) -> str:
-        """A message to a job. Running: held and sent when its turn ends. Otherwise: continued now.
-        Returns 'held' or 'queued'."""
-        text = (text or "").strip()
-        if not text:
-            raise ValueError("type a message first")
-        if len(text) > 20000:
-            raise ValueError("the message is too long (20,000 characters at most)")
-        run = self.running.get(job_id)
-        if run:
-            atomic_write(self._held_path(job_id), json.dumps(self.held(job_id) + [text]))
-            self.note(job_id, run.job.title, "Message held; it is sent when the current turn ends: " + _short(text, 100))
-            return "held"
-        self.continue_job(job_id, text)
-        return "queued"
-
-    def _send_held(self, job: Job, sid: str, result: str) -> None:
-        msgs = self.held(job.id)
-        if not msgs:
-            return
-        self._held_path(job.id).unlink(missing_ok=True)
-        if result in ("stopped", "cap_lowered", "auth_error", "killed") or not sid:
-            self.note(job.id, job.title, f"{len(msgs)} held message(s) not sent ({RESULT_WORDS.get(result, result).lower()}). Send it again from the job.")
-            return
-        try:
-            self.continue_job(job.id, "\n\n".join(msgs))
-        except ValueError as e:
-            self.note(job.id, job.title, f"Held message not sent: {e}")
-
     # ---- reading for the page
-    def read_log(self, job_id: str, offset: int = 0, limit: int = 2_000_000) -> dict:
-        """Log records from byte `offset` on (whole lines only)."""
-        p = self.log_path(job_id) if SESSION_RE.match(job_id or "") else None
-        if not p or not p.exists():
-            return {"records": [], "next": 0, "size": 0}
-        with p.open("rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            offset = max(0, min(int(offset), size))
-            f.seek(offset)
-            data = f.read(limit)
-        end = data.rfind(b"\n") + 1
-        records = []
-        for line in data[:end].splitlines():
-            try:
-                records.append(json.loads(line))
-            except ValueError:
-                continue
-        return {"records": records, "next": offset + end, "size": size}
+    def run_mark(self, job_id: str) -> tuple:
+        """Changes when the job starts, ends or is replaced. Call under the app lock."""
+        run, report = self.running.get(job_id), self.report_path(job_id)
+        return run.run_id if run else "", report, report.stat().st_mtime_ns if report else 0
 
     def handover(self, job_id: str) -> str:
         """Plain text another session can pick up from."""
@@ -2526,11 +2825,7 @@ class Sidecar:
         info = self.job_info(job_id)
         if not run and not info:
             raise ValueError("no job with that id")
-        live = StreamState()
-        for rec in self.read_log(job_id, 0, 50_000_000)["records"]:
-            ev = rec.get("e")
-            if isinstance(ev, dict):
-                live.feed(ev, rec.get("t") or 0)
+        live = replay_log(self.log_path(job_id), session=True)
         if run:
             title, brief, sid = run.job.title, run.brief or run.job.body, run.live.session_id
             where = "Still running. Latest step: " + (run.live.steps[-1][1] if run.live.steps else "starting")
@@ -2541,6 +2836,8 @@ class Sidecar:
                 ". Last step: " + live.steps[-1][1] if live.steps else ""
             )
         out = [f"Hand-over: {title} (Sidecar job {job_id})", "", "## Brief", "", brief.strip() or "(none)", "", "## Where it stopped", "", where, ""]
+        if not run and info["sections"].get("Report"):
+            out += ["## Its report", "", info["sections"]["Report"], ""]
         out += ["## Its last messages", ""] + ([f"- {_short(t, 600)}" for t in live.texts[-3:]] or ["(none)"]) + [""]
         out += ["## Files it touched (from its Edit and Write calls)", ""] + ([f"- {p}" for p in live.files] or ["(none recorded)"])
         out += ["", "Files changed by shell commands are not in this list.", ""]
@@ -2554,23 +2851,38 @@ class Sidecar:
         out += [f"Full log: {self.log_path(job_id)}", ""]
         return self.redact("\n".join(out))
 
-    def jobs(self, limit: int = 80) -> list[dict]:
-        """Finished and failed jobs, newest first, from their reports' front matter."""
-        files = [p for d in ("done", "failed") for p in self.dirs[d].glob("*.md")]
-        files.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
+    def _report_files(self, skip=()) -> list[tuple[int, int, str, bool]]:
+        """(mtime, size, path, finished well) of every report, newest first."""
+        found = []
+        for folder in ("done", "failed"):
+            with os.scandir(self.dirs[folder]) as entries:
+                for e in entries:
+                    if not e.name.endswith(".md") or e.name[:-3] in skip:
+                        continue
+                    try:
+                        st = e.stat()
+                    except OSError:
+                        continue
+                    found.append((st.st_mtime_ns, st.st_size, e.path, folder == "done"))
+        return sorted(found, reverse=True)
+
+    def jobs(self, files: list | None = None, limit: int = 80) -> list[dict]:
+        """Finished and failed jobs, newest first, from their reports' front matter. The page asks
+        every 1.5 seconds, so a report is read again only when its file changed."""
+        seen: dict[str, tuple] = {}
         out = []
-        for p in files[:limit]:
-            try:
-                with p.open(encoding="utf-8", errors="replace") as f:
-                    head = f.read(4096)
-            except OSError:
-                continue
-            meta = split_report(head)[0]
-            result = meta.get("result", "")
-            out.append(
-                {
-                    "id": p.stem,
-                    "title": self.redact(meta.get("title", p.stem)),
+        for mtime, size, path, ok in (self._report_files() if files is None else files)[:limit]:
+            known = self._reports.get(path)
+            if not known or known[0] != (mtime, size):
+                try:
+                    with open(path, encoding="utf-8", errors="replace") as f:
+                        meta = split_report(f.read(4096))[0]
+                except OSError:
+                    continue
+                result = meta.get("result", "")
+                known = (mtime, size), {
+                    "id": Path(path).stem,
+                    "title": meta.get("title", Path(path).stem),
                     "provider": meta.get("provider", "claude"),
                     "model": meta.get("model", ""),
                     "result": result,
@@ -2578,10 +2890,11 @@ class Sidecar:
                     "cost": meta.get("cost_usd", ""),
                     "session_id": meta.get("session_id", ""),
                     "finished": meta.get("finished", ""),
-                    "ok": p.parent.name == "done",
-                    "held": self.held(p.stem),
+                    "ok": ok,
                 }
-            )
+            seen[path] = known
+            out.append({**known[1], "title": self.redact(known[1]["title"])})
+        self._reports = seen
         return out
 
     def usage(self) -> dict:
@@ -2604,7 +2917,7 @@ class Sidecar:
         tokens = dict.fromkeys(TOKEN_KEYS, 0)
         seconds, runs = 0.0, 0
         try:
-            lines = self.usage_file.read_text(encoding="utf-8").splitlines() if self.usage_file.exists() else []
+            lines = self.usage_file.read_text(encoding="utf-8", errors="replace").splitlines() if self.usage_file.exists() else []
         except OSError:
             lines = []
         for line in lines:
@@ -2640,7 +2953,6 @@ class Sidecar:
             "seconds": round(seconds, 1),
             "runs": runs,
             "counted": round(sum(by_model.values()), 4),
-            "ledger_all_time": ledger_total(self.ledger),
         }
 
     def status_word(self) -> str:
@@ -2652,10 +2964,8 @@ class Sidecar:
             return "ready"
         if self.cap_reached:
             return "cap reached"
-        if self.waiting_room:
+        if self.waiting_room or self._unrecovered:
             return "waiting for room"
-        if self.stopping:
-            return "stopping"
         if self.paused:
             return "paused"
         return "running"
@@ -2672,10 +2982,6 @@ class Sidecar:
             if not r.charged:
                 live_total += cost
                 key_live[key_slot(r.job.provider)] += cost
-            agents = live.agent_rows()
-            for a in agents:
-                if a.get("cost") is not None:
-                    a["cost"] = round(a["cost"], 4)
             workers.append(
                 {
                     "id": r.job.id,
@@ -2691,11 +2997,9 @@ class Sidecar:
                     "cost": round(cost, 4),
                     "cost_source": how,
                     "tokens": live.tokens(),
-                    "agents": agents,
                     "steps": [{"t": t, "text": self.redact(s)} for t, s in live.steps[-8:]],
                     "session_id": live.session_id,
                     "continued": bool(r.job.resume),
-                    "held": self.held(r.job.id),
                     "stopping": r.killed,
                 }
             )
@@ -2721,7 +3025,9 @@ class Sidecar:
             except (JobError, OSError):
                 queued.append({"id": f.stem, "title": self.redact(f.stem), "model": "?", "lane": "?", "continue": False})
         active = set(self.running) | {j["id"] for j in queued}
-        jobs = [j for j in self.jobs() if j["id"] not in active]
+        reports = self._report_files(active)
+        jobs = self.jobs(reports)
+        done = sum(1 for r in reports if r[3])
         cap = self.state["cap"]
         return {
             "status": self.status_word(),
@@ -2738,18 +3044,18 @@ class Sidecar:
             "reserved": round(self.reserved(), 6),
             "unconfirmed": round(self.state["unconfirmed"], 6),
             "count_since": self.state["count_since"],
-            "legacy_state": bool(getattr(self, "legacy_state", False)),
+            # Records not in the totals yet: the page fetches them again when this changes.
+            "owed": sum(bool(p.get("row")) + bool(p.get("usage")) for p in self.state["pending"]),
             "started": self.started,
             "paused": self.paused,
-            "stopping": self.stopping,
             "cap_reached": self.cap_reached,
             "workers": workers,
             "queued": queued,
             "jobs": jobs,
-            "counts": {"queued": len(queued), "running": len(workers), "done": sum(1 for j in jobs if j["ok"]), "failed": sum(1 for j in jobs if not j["ok"])},
+            "counts": {"queued": len(queued), "running": len(workers), "done": done, "failed": len(reports) - done},
             "activity": [dict(a) for a in list(self.activity)[-150:]][::-1],
             "message": self.redact(self.message),
-            "alert": " ".join(self.provider_block(p) for p in sorted(self.refused)),
+            "alert": " ".join(filter(None, [*(self.provider_block(p) for p in sorted(self.refused)), self.recovery_block()])),
             "root": str(self.root),
         }
 
@@ -2911,7 +3217,6 @@ def main(argv: list[str] | None = None) -> int:
         permission_mode=args.permission_mode,
         open_browser=not args.no_browser,
     )
-
 
 
 if __name__ == "__main__":

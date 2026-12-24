@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from pathlib import Path
 
@@ -210,7 +211,7 @@ def test_finished_job_is_charged_from_tokens_not_its_reported_dollars(tmp_path):
     run_until_idle(w)
     assert (w.dirs["done"] / "j1.md").exists()
     assert w.spent == pytest.approx(sonnet_steps(3))
-    assert core.ledger_total(w.ledger) == pytest.approx(sonnet_steps(3), abs=1e-4)
+    assert sum(core.ledger_by_provider(w.ledger).values()) == pytest.approx(sonnet_steps(3), abs=1e-4)
     state = json.loads((w.root / "state.json").read_text(encoding="utf-8"))
     assert state["spent"] == pytest.approx(sonnet_steps(3))
 
@@ -581,8 +582,8 @@ def test_parallel_sessions_and_cost(tmp_path, monkeypatch):
     assert w.spent == pytest.approx(CODEX_COST + sonnet_steps(1))
     assert {j["provider"] for j in w.jobs() if j["ok"]} == {"codex", "claude"}
     info = w.job_info("x")
-    assert info["tokens"]["in"] == 10000 and info["tokens"]["cache_read"] == 4000
-    assert info["tokens"]["out"] == 1000
+    tokens = core.replay_log(w.log_path("x")).tokens()
+    assert tokens["in"] == 10000 and tokens["cache_read"] == 4000 and tokens["out"] == 1000
     assert info["meta"]["session_id"] != w.job_info("c")["meta"]["session_id"]
     assert "docs/export.md" in w.handover("x") and "Codex session" in w.handover("x")
     assert "[REDACTED]" in info["sections"]["Report"]
@@ -602,7 +603,7 @@ def test_codex_resume_charges_only_new_usage_and_retry_is_fresh(tmp_path):
     assert w.page_state()["queued"][0]["provider"] == "codex"
     run_until_idle(w)
     assert w.job_info("x")["meta"]["session_id"] == sid
-    assert w.job_info("x")["tokens"]["in"] == 10000
+    assert core.replay_log(w.log_path("x")).tokens()["in"] == 10000
     assert w.spent == pytest.approx(2 * CODEX_COST)
     w.retry("x")
     run_until_idle(w)
@@ -730,7 +731,7 @@ def test_key_caps_backfill_existing_ledger_and_reset_with_project(tmp_path):
     w = make(tmp_path, cap=None)
     assert w.key_room("claude") == 0.25
     assert w.state["key_spent"] == {"claude": 0, "codex": 0}
-    assert w.spent == 0 and core.ledger_total(w.ledger) == pytest.approx(0.40)
+    assert w.spent == 0 and sum(core.ledger_by_provider(w.ledger).values()) == pytest.approx(0.40)
 
 
 def test_project_cap_still_constrains_keys(tmp_path):
@@ -911,3 +912,620 @@ def test_worktree_serialization_and_followup_after_restart(checkouts):
     restored = make(project, cfg=None, codex_cmd=FAKE_CODEX, openai_key=OPENAI)
     run_until_idle(restored)
     assert restored.job_info("a")["meta"]["continued"] == "yes"
+
+
+# ---------- accounting and reports under trouble ----------
+
+
+def reply(mid, text="hi", model="claude-sonnet-5-5"):
+    return {"type": "assistant", "message": {"id": mid, "model": model, "content": [{"type": "text", "text": text}],
+                                             "usage": {"input_tokens": 1000, "output_tokens": 50}}}
+
+
+def test_current_models_are_priced():
+    for model in ("claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5", "claude-fable-5-2"):
+        assert core.price_key(model) == model
+
+
+def test_totals_can_be_read_while_events_arrive():
+    st, errors, done = core.StreamState(), [], threading.Event()
+
+    def read():
+        while not done.is_set():
+            try:
+                st.job_cost(), st.tokens(), st.agent_rows()
+            except Exception as e:
+                errors.append(e)
+                return
+
+    readers = [threading.Thread(target=read) for _ in range(3)]
+    for r in readers:
+        r.start()
+    for i in range(3000):
+        st.feed(reply(f"m{i}"), 0.0)
+    done.set()
+    for r in readers:
+        r.join(10)
+    assert not errors
+    assert st.job_cost()[0] == pytest.approx(3000 * (1000 * 2.0 + 50 * 10.0) / 1_000_000)
+
+
+def test_replay_counts_a_reply_holding_a_unicode_line_separator(tmp_path):
+    w = make(tmp_path)
+    for i, text in enumerate(("a\u2028b", "a\x85b", "plain")):
+        w.write_log("j", reply(f"m{i}", text))
+    assert len(core.replay_log(w.log_path("j")).msgs) == 3
+
+
+def test_locked_ledger_still_counts_spend_and_catches_up(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    write = core.append_ledger
+
+    def locked(*args, **kw):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(core, "append_ledger", locked)
+    drop(w, "j", job_text())
+    run_until_idle(w)
+    assert w.job_info("j")["meta"]["result"] == "pass" and w.report_path("j").parent.name == "done"
+    assert w.spent == pytest.approx(sonnet_steps(3))
+    assert make(tmp_path, cap=None).spent == pytest.approx(sonnet_steps(3))
+    owed = (w.root / "state.json").read_bytes()
+    monkeypatch.setattr(core, "append_ledger", write)
+    for _ in range(2):  # a restart pays what is owed; a crash before noting it does not pay twice
+        (w.root / "state.json").write_bytes(owed)
+        w = make(tmp_path, cap=None)
+        w.tick()
+        assert [r["id"] for r in core.read_ledger(w.ledger)] == ["j"] and w.usage()["runs"] == 1
+        assert not w.state["pending"] and w.spent == pytest.approx(sonnet_steps(3))
+
+
+def test_bad_file_name_is_rejected_under_an_id_the_page_can_open(tmp_path):
+    w = make(tmp_path)
+    drop(w, "my job.v2", job_text())
+    w.tick()
+    assert not w.running and "file name" in w.job_info("my-job-v2")["meta"]["reason"]
+
+
+def test_rejected_file_never_replaces_a_finished_report(tmp_path):
+    w = make(tmp_path)
+    drop(w, "j", job_text())
+    run_until_idle(w)
+    for _ in range(2):  # a second rejection reuses the first one's place
+        drop(w, "j", "not a job")
+        w.tick()
+    assert w.job_info("j")["meta"]["result"] == "pass"
+    assert w.job_info("j-2")["meta"]["result"] == "rejected" and not w.job_info("j-3")
+    drop(w, "j-2", job_text())
+    run_until_idle(w)
+    assert w.job_info("j-2")["meta"]["result"] == "pass"
+    assert not (w.dirs["failed"] / "j-2.md").exists()
+
+
+def test_job_list_follows_changed_reports_and_counts_past_the_page_limit(tmp_path):
+    w = make(tmp_path)
+    for i in range(85):
+        core.atomic_write(w.dirs["done"] / f"r{i}.md", f"---\ntitle: Old {i}\nresult: pass\n---\n")
+    s = w.page_state()
+    assert len(s["jobs"]) == 80 and s["counts"]["done"] == 85
+    core.atomic_write(w.dirs["done"] / "r3.md", "---\ntitle: Changed title\nresult: pass\n---\n")
+    assert w.page_state()["jobs"][0]["title"] == "Changed title"
+    (w.dirs["done"] / "r3.md").unlink()
+    assert w.page_state()["counts"]["done"] == 84
+
+
+def crashed(w, job_id):
+    """Put a finished job's files back as a crash before the cleanup would have left them."""
+    w.dirs["running"].joinpath(f"{job_id}.md").write_text(job_text(), encoding="utf-8")
+
+
+def test_crash_around_the_charge_counts_a_run_exactly_once(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    notes = {}
+    charge = w._charge
+    monkeypatch.setattr(w, "_charge", lambda *a: (notes.update(side=w._sidecar("j").read_text()), charge(*a)))
+    drop(w, "j", job_text())
+    run_until_idle(w)
+    before = json.loads((w.root / "state.json").read_text())
+    for charged in (True, False):  # died after the charge, then died just before it
+        if not charged:
+            w.ledger.unlink()
+            w.usage_file.unlink()
+            state = {**before, "spent": 0, "key_spent": {}, "charged": []}
+            (w.root / "state.json").write_text(json.dumps(state), encoding="utf-8")
+        crashed(w, "j")
+        w._sidecar("j").write_text(notes["side"], encoding="utf-8")
+        w2 = make(tmp_path, cap=None)
+        assert w2.spent == pytest.approx(sonnet_steps(3))
+        assert len(core.read_ledger(w2.ledger)) == 1 and w2.usage()["runs"] == 1
+        assert w2.job_info("j")["meta"]["result"] == "pass" and not list(w2.dirs["running"].iterdir())
+
+
+def test_recovery_never_copies_raw_output(tmp_path):
+    w = make(tmp_path)
+    crashed(w, "j")
+    old_key = "sk-ant-api03-OLD-REPLACED-KEY-000000"
+    (w.dirs["tmp"] / "j.out").write_text(old_key, encoding="utf-8")
+    w2 = make(tmp_path, cap=None)
+    assert old_key not in w2.report_path("j").read_text(encoding="utf-8")
+
+
+def test_recovered_codex_turn_is_not_charged_again_by_a_follow_up(tmp_path):
+    w = make(tmp_path, codex_cmd=FAKE_CODEX, openai_key=OPENAI)
+    drop(w, "x", codex_job())
+    run_until_idle(w)
+    sid = w.job_info("x")["meta"]["session_id"]
+    usage = w.codex_home("x") / f"usage-{sid}.json"
+    totals = json.loads(usage.read_text())
+    usage.unlink()
+    w.report_path("x").unlink()
+    (w.dirs["running"] / "x.md").write_text(codex_job(), encoding="utf-8")
+    w2 = make(tmp_path, cap=None, codex_cmd=FAKE_CODEX, openai_key=OPENAI)
+    assert json.loads(usage.read_text()) == totals and w2.job_info("x")["meta"]["session_id"] == sid
+
+
+def test_unreadable_state_is_not_replaced_with_defaults(tmp_path, monkeypatch):
+    make(tmp_path, cap=7)
+    state = tmp_path / core.STATE_DIR_NAME / "state.json"
+    before = state.read_bytes()
+    read = Path.read_text
+
+    def locked(self, *args, **kw):
+        if self.name == "state.json":
+            raise PermissionError("in use")
+        return read(self, *args, **kw)
+
+    monkeypatch.setattr(Path, "read_text", locked)
+    with pytest.raises(PermissionError):
+        make(tmp_path, cap=None)
+    assert state.read_bytes() == before
+
+
+def test_cache_write_split_reported_late_is_counted_once():
+    st = core.StreamState()
+    for usage in ({"cache_creation_input_tokens": 1000},
+                  {"cache_creation_input_tokens": 1000, "cache_creation": {"ephemeral_5m_input_tokens": 1000}}):
+        st.feed({"type": "assistant", "message": {"id": "m", "model": "claude-sonnet-5-5", "content": [], "usage": usage}}, 0.0)
+    assert st.job_cost()[0] == pytest.approx(1000 * 2.5 / 1_000_000)
+
+
+def test_exactly_one_dollar_of_room_starts_a_job(tmp_path):
+    w = make(tmp_path, cap=2.01)
+    w.state["spent"] = 1.01
+    drop(w, "j", job_text())
+    w.tick()
+    assert "j" in w.running
+    run_until_idle(w)
+
+
+def test_missing_usage_hold_stops_a_running_job(tmp_path):
+    w = make(tmp_path, cap=10)
+    drop(w, "j", job_text(body="FAKE sleep=20"))
+    wait_for(lambda: w.live_cost() > 0, w)
+    w.state["spent"], w.state["unconfirmed"] = 9.0, 1.25
+    w.tick()
+    assert w.running["j"].killed and w.cap_reached
+    w.kill_all()
+
+
+def test_retry_after_a_follow_up_keeps_the_declared_outputs(tmp_path):
+    w = make(tmp_path)
+    drop(w, "j", job_text(extra="outputs: a.md, b.md\n"))
+    run_until_idle(w)
+    for _ in range(2):
+        w.continue_job("j", "more")
+        assert core.parse_job((w.dirs["queue"] / "j.md").read_text(), "j").outputs == ()
+        run_until_idle(w)
+    w.retry("j")
+    assert core.parse_job((w.dirs["queue"] / "j.md").read_text(), "j").outputs == ("a.md", "b.md")
+
+
+def test_output_check_compares_contents(tmp_path):
+    p = tmp_path / "a.md"
+    assert core._fingerprint(p) is None
+    p.write_text("same")
+    before = core._fingerprint(p)
+    os.utime(p, (1, 1))
+    assert core._same_print(before, core._fingerprint(p))
+    p.write_text("new")
+    assert not core._same_print(before, core._fingerprint(p))
+
+
+def test_output_that_cannot_be_read_is_not_a_change(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    (tmp_path / "a.md").write_text("x")
+    answers = iter(("digest", core.UNREADABLE))
+    monkeypatch.setattr(core, "_fingerprint", lambda p: next(answers))
+    drop(w, "j", job_text(extra="outputs: a.md\n"))
+    run_until_idle(w)
+    meta = w.job_info("j")["meta"]
+    assert meta["result"] == "not_done" and "could not be read" in meta["reason"]
+
+
+def test_retry_outputs_cannot_widen_a_new_job():
+    with pytest.raises(core.JobError):
+        core.parse_job(job_text(extra="retry_outputs: b.md\n"))
+
+
+def test_rejected_name_avoids_running_and_queued_jobs(tmp_path):
+    w = make(tmp_path)
+    w.set_parallel(1)
+    drop(w, "my-job", job_text(body="FAKE sleep=5"))
+    w.tick()
+    drop(w, "my-job-2", job_text())
+    drop(w, "my job", job_text())
+    w._reject(w.dirs["queue"] / "my job.md", "bad name")
+    assert w.job_info("my-job-3")["meta"]["result"] == "rejected"
+    w.kill_all()
+
+
+def test_front_matter_needs_a_whole_closing_line():
+    with pytest.raises(core.JobError):
+        core.parse_job("---\ntitle: x\n---oops\nDo it.\n")
+    assert core.parse_job("---\ntitle: x\n---\n--- a rule\n").body == "--- a rule\n"
+
+
+def test_stop_before_launch_starts_nothing(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    env = core.child_env
+
+    def stop_first(*args):
+        w.running["j"].killed = True
+        return env(*args)
+
+    monkeypatch.setattr(core, "child_env", stop_first)
+    monkeypatch.setattr(core.subprocess, "Popen", lambda *a, **k: pytest.fail("launched"))
+    drop(w, "j", job_text())
+    run_until_idle(w)
+    assert w.job_info("j")["meta"]["result"] == "killed" and not w.spent
+
+
+def test_handover_has_the_report_and_only_this_session(tmp_path):
+    w = make(tmp_path)
+    drop(w, "j", job_text(body="FAKE edit=old.md result=first"))
+    run_until_idle(w)
+    drop(w, "j", job_text(body="FAKE edit=new.md result=second"))
+    run_until_idle(w)
+    w.continue_job("j", "FAKE steps=1\nthanks")
+    run_until_idle(w)
+    text = w.handover("j")
+    assert "new.md" in text and "old.md" not in text and "You said: thanks" in text
+
+
+@pytest.mark.skipif(os.name != "nt", reason="sidecar.cmd is for Windows")
+def test_windows_launcher_never_runs_a_python_from_the_current_folder(tmp_path):
+    for name in ("python.cmd", "python.bat"):
+        (tmp_path / name).write_text("@echo PLANTED\n")
+    env = {**os.environ, "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]}
+    out = subprocess.run(["cmd", "/c", str(ROOT / "sidecar.cmd"), "--help"], cwd=tmp_path, env=env,
+                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    assert "PLANTED" not in out.stdout and "--project" in out.stdout
+
+
+def test_launcher_settings_do_not_reach_jobs(monkeypatch):
+    monkeypatch.setenv("NoDefaultCurrentDirectoryInExePath", "1")
+    assert "NODEFAULTCURRENTDIRECTORYINEXEPATH" in {k.upper() for k in core.child_env(KEY)}  # the user's own
+    monkeypatch.setenv("SIDECAR_LAUNCHER", "1")
+    assert not {"NODEFAULTCURRENTDIRECTORYINEXEPATH", "SIDECAR_LAUNCHER"} & {k.upper() for k in core.child_env(KEY)}
+
+
+@pytest.mark.parametrize("restart", (True, False))
+def test_running_files_stay_until_the_charge_is_saved(tmp_path, monkeypatch, restart):
+    w = make(tmp_path)
+    drop(w, "j", job_text())
+    write = core.atomic_write
+
+    def locked(path, text):
+        if path.name == "state.json":
+            raise PermissionError("in use")
+        write(path, text)
+
+    monkeypatch.setattr(core, "atomic_write", locked)
+    run_until_idle(w)
+    assert w.spent == pytest.approx(sonnet_steps(3)) and not core.read_ledger(w.ledger)
+    assert (w.dirs["running"] / "j.md").exists() and w._sidecar("j").exists()
+    w.retry("j")
+    w.tick()
+    assert not w.running  # the retry waits for the files to go
+    (w.dirs["queue"] / "j.md").unlink()
+    monkeypatch.setattr(core, "atomic_write", write)
+    if restart:
+        w = make(tmp_path, cap=None)
+        w.set_cap(190)
+        assert w.job_info("j")["meta"]["result"] == "pass"
+    w.tick()
+    w.tick()
+    assert not list(w.dirs["running"].iterdir()) and not w.state["pending"]
+    assert len(core.read_ledger(w.ledger)) == 1 and w.usage()["runs"] == 1
+    if not restart:
+        assert make(tmp_path, cap=None).spent == pytest.approx(sonnet_steps(3))
+
+
+@pytest.mark.parametrize("restart", (True, False))
+def test_spend_counts_when_no_report_can_be_written(tmp_path, monkeypatch, restart):
+    w = make(tmp_path)
+    drop(w, "j", job_text())
+    write = core.atomic_write
+
+    def full(path, text):
+        if path.parent.name in ("done", "failed"):
+            raise OSError("disk full")
+        write(path, text)
+
+    monkeypatch.setattr(core, "atomic_write", full)
+    run_until_idle(w)
+    assert w.spent == pytest.approx(sonnet_steps(3)) and len(core.read_ledger(w.ledger)) == 1
+    drop(w, "j ", job_text()) if os.name != "nt" else drop(w, "j!", job_text())
+    w.tick()
+    assert "j" not in [r["id"] for r in w.jobs()] and w._unwritten["j"][0].parent.name == "done"
+    if restart:  # still unwritable: the spend is known, so other jobs may start
+        w = make(tmp_path, cap=None)
+        assert not w._unrecovered
+    monkeypatch.setattr(core, "atomic_write", write)
+    w.tick()
+    w.tick()
+    assert w.job_info("j")["meta"]["result"] == ("interrupted" if restart else "pass")
+    assert w.spent == pytest.approx(sonnet_steps(3)) and len(core.read_ledger(w.ledger)) == 1
+    assert not list(w.dirs["running"].iterdir())
+
+
+def test_outputs_are_read_outside_the_scheduler(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    seen = []
+    monkeypatch.setattr(core, "_fingerprint", lambda p: seen.append(threading.current_thread()) or str(len(seen)))
+    drop(w, "j", job_text(extra="outputs: a.md\n"))
+    run_until_idle(w)
+    assert len(seen) == 2 and threading.current_thread() not in seen
+    assert w.job_info("j")["meta"]["result"] == "pass"
+
+
+def test_rejections_that_share_an_id_are_both_kept(tmp_path):
+    w = make(tmp_path)
+    for name in ("my job", "my.job", "my job"):
+        drop(w, name, job_text(body=f"Brief of {name}"))
+        w.tick()
+    assert "Brief of my job" in w.report_path("my-job").read_text()
+    assert "Brief of my.job" in w.report_path("my-job-2").read_text()
+    assert not w.report_path("my-job-3")
+
+
+def test_owed_records_wait_for_a_locked_usage_file(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    drop(w, "j", job_text())
+    save = w.save_state
+    saves = []
+    monkeypatch.setattr(w, "save_state", lambda: (save(), saves.append((w.root / "state.json").read_bytes())))
+    run_until_idle(w)
+    owed = next(s for s in saves if json.loads(s)["pending"])  # crash: written, but not noted as written
+    (w.root / "state.json").write_bytes(owed)
+    read = Path.read_text
+
+    def locked(self, *a, **kw):
+        if self.name == "usage.jsonl":
+            raise PermissionError("in use")
+        return read(self, *a, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_text", locked)
+        w = make(tmp_path, cap=None)
+        w.tick()
+        assert w.page_state()["owed"] == 2
+    w.tick()
+    assert w.page_state()["owed"] == 0
+    assert len(core.read_ledger(w.ledger)) == 1 and w.usage()["runs"] == 1
+
+
+def test_recovery_keeps_a_finished_runs_result_and_duration(tmp_path):
+    w = make(tmp_path)
+    core.atomic_write(w.dirs["done"] / "j.md", "---\nid: j\nresult: pass\ncost_usd: 0.2500 (counted)\nduration_s: 12.5\n---\n")
+    crashed(w, "j")
+    w = make(tmp_path, cap=None)
+    assert core.read_ledger(w.ledger)[0]["cost_usd"] == "0.250000"  # its log is gone, its report is not
+    row = json.loads(w.usage_file.read_text())
+    assert row["result"] == "pass" and row["duration_s"] == 12.5
+
+
+def test_recovery_waits_for_a_locked_log(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    drop(w, "j", job_text())
+    run_until_idle(w)
+    before = json.loads((w.root / "state.json").read_text())
+    w.ledger.unlink()
+    w.usage_file.unlink()
+    (w.root / "state.json").write_text(json.dumps({**before, "spent": 0, "key_spent": {}, "charged": []}))
+    crashed(w, "j")
+    opened = Path.open
+
+    def locked(self, *a, **kw):
+        if self == w.log_path("j") and "a" not in str(a):
+            raise PermissionError("in use")
+        return opened(self, *a, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "open", locked)
+        w = make(tmp_path, cap=None)
+        w.started = True
+        drop(w, "k", job_text())
+        w.tick()
+        assert not w.spent and not w.running and (w.dirs["running"] / "j.md").exists()
+        s = w.page_state()
+        assert s["status"] == "waiting for room" and "(j)" in s["blocked"] and "(j)" in s["alert"]
+    (w.dirs["queue"] / "k.md").unlink()
+    w.tick()
+    assert w.spent == pytest.approx(sonnet_steps(3)) and not list(w.dirs["running"].iterdir())
+    assert w.job_info("j")["meta"]["result"] == "pass"
+
+
+def test_a_run_id_is_kept_while_its_running_file_is_held(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    live = core.StreamState()
+    unlink = Path.unlink
+
+    def held(self, *a, **kw):
+        if self.name == "j.md":
+            raise PermissionError("in use")
+        unlink(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "unlink", held)
+    crashed(w, "j")
+    w._sidecar("j").write_text(json.dumps({"run_id": "held"}))
+    w._charge("held", "j", "J", "claude", "sonnet", "pass", 1.0, live, 0.5, True, "")
+    for i in range(core.CHARGED_KEPT + 5):
+        w._charge(f"r{i}", f"x{i}", "X", "claude", "sonnet", "pass", 1.0, live, 0.0, True, "")
+    assert "held" in w.state["charged"] and len(w.state["charged"]) == core.CHARGED_KEPT + 1
+    w = make(tmp_path, cap=None)
+    assert w.spent == pytest.approx(0.5) and "held" in w.state["charged"]
+
+
+def test_linked_outputs_are_never_opened(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    seen = {}
+    monkeypatch.setattr(core, "_fingerprint", lambda p, contents=True: seen.update({p.name: contents}) or "x")
+    real = Path.resolve
+    outside = {"out.md": tmp_path.parent / "secret", "state.md": w.root / "state.json", "other.md": tmp_path / "sub" / ".sidecar" / "x"}  # stands in for links
+    monkeypatch.setattr(Path, "resolve", lambda self, *a, **kw: outside.get(self.name) or real(self, *a, **kw))
+    job = core.parse_job(job_text(extra="outputs: a.md, out.md, state.md, other.md\n"), "j", w.cfg)
+    w._output_prints(core.Run(job=job, path=tmp_path / "j.md", cwd=tmp_path, started=0.0, run_id="r", room=1.0))
+    assert seen == {"a.md": True, "out.md": False, "state.md": False, "other.md": False}
+    monkeypatch.undo()
+    p = tmp_path / "a.md"
+    p.write_text("x")
+    monkeypatch.setattr(Path, "open", lambda *a, **k: pytest.fail("opened"))
+    assert core._fingerprint(p, contents=False)[0] == ""
+
+
+def test_a_cut_off_record_does_not_swallow_the_next_one(tmp_path):
+    w = make(tmp_path)
+    w.usage_file.write_text('{"time": "2026')
+    core.append_ledger(w.ledger, "old", "sonnet", 0.1, 1.0, "pass")
+    with w.ledger.open("a", newline="") as f:
+        f.write("2099-01-01T00:00:00,cut,sonnet,99.0,1")
+    drop(w, "j", job_text())
+    run_until_idle(w)
+    assert w.usage()["runs"] == 1
+    assert [r["id"] for r in core.read_ledger(w.ledger)] == ["old", "j"]
+    assert core.ledger_by_provider(w.ledger)["claude"] < 99
+
+
+def test_older_runs_without_an_id_are_charged_once(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    drop(w, "j", job_text())
+    run_until_idle(w)
+    spent = w.spent
+    crashed(w, "j")
+    unlink = Path.unlink
+
+    def held(self, *a, **kw):
+        if self.name == "j.md":
+            raise PermissionError("in use")
+        unlink(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "unlink", held)
+    for _ in range(2):
+        assert make(tmp_path, cap=None).spent == pytest.approx(spent * 2)  # the old run, once
+
+
+def test_recovery_reads_a_log_once_while_another_file_is_held(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    crashed(w, "j")
+    write, replay, reads = core.atomic_write, core.replay_log, []
+
+    def held(path, text):
+        if path.parent.name == "failed":
+            raise PermissionError("in use")
+        write(path, text)
+
+    monkeypatch.setattr(core, "replay_log", lambda *a, **k: reads.append(1) or replay(*a, **k))
+    monkeypatch.setattr(core, "atomic_write", held)
+    w = make(tmp_path, cap=None)
+    for _ in range(3):
+        w.tick()
+    assert len(reads) == 1 and (w.dirs["running"] / "j.md").exists()
+    monkeypatch.setattr(core, "atomic_write", write)
+    w.tick()
+    assert w.job_info("j")["meta"]["result"] == "interrupted" and not w._replays
+
+
+def test_a_start_that_fails_leaves_no_mark_and_a_cut_line_keeps_runs_apart(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    drop(w, "j", job_text())
+    run_until_idle(w)
+    log = w.log_path("j")
+    with log.open("a", encoding="utf-8", newline="") as f:
+        f.write('{"t": 1, "e": {"ty')
+    w.retry("j")
+    move = core.move_job
+
+    def held(*a):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(core, "move_job", held)
+    w.tick()
+    size = log.stat().st_size
+    w.tick()
+    assert log.stat().st_size == size and not w.running
+    monkeypatch.setattr(core, "move_job", move)
+    run_until_idle(w)
+    assert len(core.replay_log(log).msgs) == 3
+    assert w.spent == pytest.approx(2 * sonnet_steps(3))
+
+
+@pytest.mark.parametrize("start", ("", "time,id,mo", "time,id,model,cost_usd,duration_s,result"))
+def test_a_ledger_cut_off_in_its_header_is_started_again(tmp_path, start):
+    p = tmp_path / "ledger.csv"
+    p.write_text(start)
+    core.append_ledger(p, "j", "sonnet", 0.5, 1.0, "pass")
+    assert core.ledger_by_provider(p)["claude"] == 0.5
+
+
+def test_a_row_that_landed_before_the_write_failed_is_not_added_again(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    write, failed = core.append_ledger, []
+
+    def lands_then_fails(*args):
+        write(*args)
+        if not failed:
+            failed.append(1)
+            raise OSError("flush failed")
+
+    monkeypatch.setattr(core, "append_ledger", lands_then_fails)
+    drop(w, "j", job_text())
+    run_until_idle(w)
+    w.tick()
+    assert failed and len(core.read_ledger(w.ledger)) == 1 and w.usage()["runs"] == 1 and not w.state["pending"]
+
+
+def test_caps_hold_while_record_files_fail(tmp_path, monkeypatch):
+    w = make(tmp_path)
+    checked = []
+    monkeypatch.setattr(w, "_cap_check", lambda: checked.append(1))
+    monkeypatch.setattr(w, "_write_records", lambda: 1 / 0)
+    w.safe_tick()
+    assert checked
+    stat = Path.stat
+
+    def broken(self, **kw):
+        if self.name in ("ledger.csv", "usage.jsonl"):
+            raise PermissionError("no access")
+        return stat(self, **kw)
+
+    monkeypatch.setattr(Path, "stat", broken)
+    assert w._record_sizes() == [0, 0]
+
+
+def test_a_hard_linked_output_is_not_read(tmp_path):
+    p = tmp_path / "a.md"
+    p.write_text("x")
+    before = core._fingerprint(p)
+    os.link(p, tmp_path / "b.md")
+    assert before[0] and not core._fingerprint(p)[0]
+    assert core._same_print(before, core._fingerprint(p))  # a new link alone is not an edit
+
+
+def test_a_report_with_a_cost_releases_the_recovered_hold(tmp_path):
+    w = make(tmp_path)
+    for cost, held in (("0.2500", 0), ("0.0000", 3)):
+        core.atomic_write(w.dirs["failed"] / "j.md", f"---\nid: j\nresult: fail\ncost_usd: {cost}\n---\n")
+        crashed(w, "j")
+        w._sidecar("j").write_text(json.dumps({"run_id": cost, "provider": "openai", "reserved": 3}))
+        assert make(tmp_path, cap=None).state["unconfirmed"] == held

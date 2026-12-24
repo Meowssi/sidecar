@@ -15,6 +15,7 @@ CLI session. Ask for focused changes using one replacement per output.
 The runner validates exact matches, checks for stale snapshots and parses
 Python, TOML and JSON outputs locally before writing. Each file is replaced
 individually. Inspect partial changes after interruption or disk errors.
+Outputs must be on the same drive as the project's `.sidecar/` folder.
 For tasks needing a test suite, run it separately or use a CLI runner.
 
 Retry takes fresh snapshots of the same paths. A cancelled request can still
@@ -70,23 +71,16 @@ and are shared with Codex. No subscription login or automatic fallback.
 
 ## Credentials, limits and failures
 
-- Store keys in distinct system keyring entries, preserving Claude's existing
-  entry. Pass only the selected credential to each CLI. Never return keys to
-  the page. Use API billing for all runners, without a subscription fallback.
-- Leave jobs for missing or refused keys queued with a visible reason.
-  Other providers can keep running. Never reroute a job to another account.
-- Reuse global concurrency, lane limits, timeout, output checks and the project
-  spend cap. Optional key caps apply to each provider within the project. A key
-  at its cap stops only that runner. Price Codex input, cached input and output
-  separately. Codex reports usage at turn completion. In-flight turns can
-  exceed either cap and interrupted turns can lack usage. Show those limits
-  to the operator.
-- Use Codex's local permissions and an isolated configuration. Protect Sidecar
-  state against writes. Windows restricted tokens still permit reads. Claude tool patterns and Codex sandbox
-  rules have different semantics. Document those differences.
-
-## Verification
-
-Use fake CLIs and an in-memory keyring. Cover mixed concurrent runs, limits,
-stop, missing and rejected keys, redaction, billing, replay, retry, continuation,
-default changes, and old Claude job files. Run the existing test suite as well.
+- Each key has its own system keyring entry. Sidecar passes only the selected
+  key to each CLI and never returns a key to the page. All runners use API
+  billing. There is no fallback to a subscription.
+- Jobs for a missing or refused key stay queued with a visible reason while
+  other runners carry on. Sidecar never moves a job to another account.
+- Jobs at once, lanes, timeouts, output checks and the project spend cap apply
+  to every runner. A key at its own cap stops only the jobs using that key.
+  Codex reports usage at turn completion, so a turn can exceed either cap and
+  an interrupted turn can lack usage.
+- Codex jobs run with a permission profile and a private configuration that
+  makes Sidecar's state read-only. Windows restricted tokens still permit
+  reads. Claude tool patterns and Codex sandbox rules work differently. See
+  [Safety](../README.md#safety).

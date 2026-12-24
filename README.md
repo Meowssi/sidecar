@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img alt="The Sidecar page: the job list on the left, the selected job's steps and cost on the right, the spend bar at the top" src="docs/themes/apple-dark.png" width="900">
+  <img alt="The Sidecar page: the job list on the left, the selected job's steps and cost on the right, the spend bar at the top" src="docs/themes/apple-dark.webp" width="900">
 </p>
 
 ## Why
@@ -155,7 +155,7 @@ providers, copy a hand-over into a new job.
 Select the job to see its reason and report. A rejected job never started.
 Correct its front matter before submitting it again. For reviews, ask for
 findings in the final message unless you need a file. Use `outputs` to list
-required files so Sidecar can check that they changed.
+required files so Sidecar can check that their contents changed.
 
 Sidecar treats an opening `Not done:` as incomplete work. A later heading
 about excluded checks does not determine the result. Refused edits and
@@ -219,7 +219,7 @@ Agents working on the code itself should read [AGENTS.md](AGENTS.md) first.
   them after **Get set up**, or you write them yourself. The format is in
   `.sidecar/README-for-claude.md` (rewritten each time Sidecar starts) and
   `sidecar/job_template.md`.
-- **One job, one run.** Sidecar starts the chosen CLI once per job, in the background.
+- **One job, one run.** Sidecar starts the chosen CLI, or sends one OpenAI API request, once per job in the background.
   Reports land in `.sidecar/done/` or `.sidecar/failed/`. Jobs never commit or push: changes
   stay in the job's working tree for you to review.
 - **Jobs at once.** Settings has a "Jobs at once" number (1 to 10, default 3). It caps how
@@ -234,7 +234,8 @@ Agents working on the code itself should read [AGENTS.md](AGENTS.md) first.
   Sidecar after changing the file. The saved Settings selection overrides
   `default_provider`.
 
-Sidecar keeps everything in `.sidecar/` inside the project and writes nothing outside it. Add
+Sidecar keeps its own files in `.sidecar/` inside the project. Outside it, only jobs change files:
+the CLIs edit their checkout, and direct API jobs write the outputs they declare. Add
 `.sidecar/` to your project's `.gitignore`.
 
 ## Themes
@@ -243,24 +244,24 @@ Ten themes, each with a light and a dark mode. Open Settings (the gear button) a
 
 <table>
   <tr>
-    <td align="center"><img alt="Apple, dark theme" src="docs/themes/apple-dark.png" width="440"><br>Apple, dark</td>
-    <td align="center"><img alt="Paper, dark theme" src="docs/themes/paper-dark.png" width="440"><br>Paper, dark</td>
+    <td align="center"><img alt="Apple, dark theme" src="docs/themes/apple-dark.webp" width="440"><br>Apple, dark</td>
+    <td align="center"><img alt="Paper, dark theme" src="docs/themes/paper-dark.webp" width="440"><br>Paper, dark</td>
   </tr>
   <tr>
-    <td align="center"><img alt="Terminal, dark theme" src="docs/themes/terminal-dark.png" width="440"><br>Terminal, dark</td>
-    <td align="center"><img alt="Graphite, light theme" src="docs/themes/graphite-light.png" width="440"><br>Graphite, light</td>
+    <td align="center"><img alt="Terminal, dark theme" src="docs/themes/terminal-dark.webp" width="440"><br>Terminal, dark</td>
+    <td align="center"><img alt="Graphite, light theme" src="docs/themes/graphite-light.webp" width="440"><br>Graphite, light</td>
   </tr>
   <tr>
-    <td align="center"><img alt="Pop, light theme" src="docs/themes/pop-light.png" width="440"><br>Pop, light</td>
-    <td align="center"><img alt="Nord, dark theme" src="docs/themes/nord-dark.png" width="440"><br>Nord, dark</td>
+    <td align="center"><img alt="Pop, light theme" src="docs/themes/pop-light.webp" width="440"><br>Pop, light</td>
+    <td align="center"><img alt="Nord, dark theme" src="docs/themes/nord-dark.webp" width="440"><br>Nord, dark</td>
   </tr>
   <tr>
-    <td align="center"><img alt="Sunset, light theme" src="docs/themes/sunset-light.png" width="440"><br>Sunset, light</td>
-    <td align="center"><img alt="Forest, dark theme" src="docs/themes/forest-dark.png" width="440"><br>Forest, dark</td>
+    <td align="center"><img alt="Sunset, light theme" src="docs/themes/sunset-light.webp" width="440"><br>Sunset, light</td>
+    <td align="center"><img alt="Forest, dark theme" src="docs/themes/forest-dark.webp" width="440"><br>Forest, dark</td>
   </tr>
   <tr>
-    <td align="center"><img alt="Synthwave, dark theme" src="docs/themes/synthwave-dark.png" width="440"><br>Synthwave, dark</td>
-    <td align="center"><img alt="Mono Ink, light theme" src="docs/themes/mono-ink-light.png" width="440"><br>Mono Ink, light</td>
+    <td align="center"><img alt="Synthwave, dark theme" src="docs/themes/synthwave-dark.webp" width="440"><br>Synthwave, dark</td>
+    <td align="center"><img alt="Mono Ink, light theme" src="docs/themes/mono-ink-light.webp" width="440"><br>Mono Ink, light</td>
   </tr>
 </table>
 
@@ -291,6 +292,9 @@ briefs, logs and job-specific Codex homes with session history.
 - Tested on Windows first. macOS and Linux are untested.
 - The cost count is Sidecar's own measurement. If prices change, update `prices.json`.
 - Not a sandbox (see Safety).
+- On Windows, jobs stop with Sidecar even if it crashes, unless `sidecar.log` says
+  `no job object`. In that case, and on macOS and Linux, a crash can leave a CLI
+  running and spending. Check for it before you restart.
 
 ## Contributing
 

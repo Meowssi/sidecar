@@ -225,6 +225,8 @@ class App:
                 self.browsing.release()
         with self.lock:
             w = self.w
+            if self.quit.is_set() and name != "quit":
+                raise ValueError("Sidecar is closing.")
             if name == "project":
                 path = body.get("path")
                 if not isinstance(path, str) or not path.strip() or "\x00" in path:
@@ -279,11 +281,14 @@ class App:
                 w.set_key_cap(body.get("provider"), body["cap"])
                 return {"ok": True, "message": "Key cap removed." if body["cap"] is None else "Key cap saved."}
             if name == "cap":
+                cap, restart = body.get("cap"), body.get("restart", False)
+                if not isinstance(restart, bool):
+                    raise ValueError("restart must be true or false")
                 try:
-                    cap = float(body.get("cap"))
+                    cap = float("" if isinstance(cap, bool) else cap)
                 except (TypeError, ValueError):
                     raise ValueError("type the cap as a number of dollars") from None
-                w.set_cap(cap, restart=bool(body.get("restart")))
+                w.set_cap(cap, restart=restart)
                 return {"ok": True}
             if name == "parallel":
                 n = body.get("parallel")
@@ -301,6 +306,7 @@ class App:
                 w.started = True
                 w.paused = False
                 w.log("Started. Jobs in the queue run now.")
+                w.safe_tick()  # do not wait for the next scheduler second
                 return {"ok": True}
             if name == "pause":
                 w.paused = True
@@ -358,10 +364,18 @@ def make_handler(app: App):
             return True
 
         def _token_ok(self) -> bool:
-            if not hmac.compare_digest(self.headers.get(TOKEN_HEADER, ""), app.token):
+            if not hmac.compare_digest(self.headers.get(TOKEN_HEADER, "").encode("utf-8"), app.token.encode("utf-8")):
                 self._json(403, {"error": "missing or wrong page token; reload the page"})
                 return False
             return True
+
+        def _failed(self, e: Exception) -> None:
+            """A file in use or a bug: answer, so the page can say so instead of losing the connection."""
+            if isinstance(e, ConnectionError):
+                return  # the browser went away
+            if app.w:
+                app.w.log(f"{urlparse(self.path).path} failed ({type(e).__name__}: {e})")
+            self._json(500, {"error": f"Sidecar could not do that ({type(e).__name__}). See .sidecar/sidecar.log."})
 
         def do_OPTIONS(self):
             self._json(405, {"error": "not allowed"})
@@ -396,29 +410,45 @@ def make_handler(app: App):
                     if not self._token_ok():
                         return
                     w = app.w
-                    if url.path == "/api/state":
-                        data = app.state()
-                    elif not w:
+                    data = app.state() if url.path == "/api/state" else None
+                if data is None:
+                    # Old reports and logs can be large. Read them without holding up the cap checks.
+                    if not w:
                         raise ValueError("Choose a project first.")
-                    elif url.path == "/api/log":
-                        data = w.read_log(q.get("id", ""), int(q.get("from", "0") or 0))
-                    elif url.path == "/api/report":
+                    if url.path == "/api/report":
                         info = w.job_info(q.get("id", ""))
                         if not info:
                             self._json(404, {"error": "no finished job with that id"})
                             return
-                        data = {"meta": info["meta"], "sections": info["sections"], "path": str(info["path"]),
-                                "agents": info["agents"], "tokens": info["tokens"]}
+                        data = {"meta": info["meta"], "sections": info["sections"], "path": str(info["path"])}
                     elif url.path == "/api/handover":
-                        data = {"text": w.handover(q.get("id", ""))}
+                        for _ in range(5):  # the job may start again or end while its files are read
+                            with app.lock:
+                                mark = w.run_mark(q.get("id", ""))
+                            failed = None
+                            try:
+                                data = {"text": w.handover(q.get("id", ""))}
+                            except (OSError, ValueError) as e:
+                                failed = e
+                            with app.lock:
+                                if mark == w.run_mark(q.get("id", "")):
+                                    if failed:
+                                        raise failed
+                                    break
+                        else:
+                            raise ValueError("This job is changing. Try again.")
                     elif url.path == "/api/usage":
                         data = w.usage()
                     else:
                         self._json(404, {"error": "not found"})
                         return
+                    if not self._token_ok():  # the project changed meanwhile
+                        return
                 self._json(200, data)
             except ValueError as e:
                 self._json(400, {"error": str(e)})
+            except Exception as e:
+                self._failed(e)
 
         def do_POST(self):
             if not self._host_ok():
@@ -464,6 +494,8 @@ def make_handler(app: App):
                 self._json(404, {"error": "no such action"})
             except (ValueError, W.KeyVaultError) as e:
                 self._json(400, {"error": app.w.redact(str(e)) if app.w else str(e)})
+            except Exception as e:
+                self._failed(e)
 
     return Handler
 
@@ -480,17 +512,14 @@ def _ping(port: int) -> bool:
         return False
 
 
-def tick_loop(app: App, stop: threading.Event) -> None:
-    while not stop.is_set():
+def tick_loop(app: App) -> None:
+    while not app.quit.is_set():
         with app.lock:
             if app.quit.is_set():
                 break
-            w = app.w
-            if w:
-                w.safe_tick()
-        if w and w.stopping and not w.running:
-            break
-        stop.wait(1.0)
+            if app.w:
+                app.w.safe_tick()
+        app.quit.wait(1.0)
 
 
 def serve(
@@ -540,8 +569,7 @@ def serve(
             app_out.append(app)
         url = f"http://127.0.0.1:{real_port}/"
         print(f"Sidecar page: {url}\nClosing the browser tab does not stop Sidecar. Click Quit on the page, or close this window.")
-        stop = threading.Event()
-        ticker = threading.Thread(target=tick_loop, args=(app, stop), daemon=True)
+        ticker = threading.Thread(target=tick_loop, args=(app,), daemon=True)
         ticker.start()
         web = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True)
         web.start()
@@ -554,7 +582,6 @@ def serve(
                 ticker.join(0.5)
         except KeyboardInterrupt:
             pass
-        stop.set()
         with app.lock:
             app.quit.set()
             if app.w:

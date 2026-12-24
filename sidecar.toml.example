@@ -16,8 +16,8 @@ allowed_commands = [
     "npm test *",
 ]
 
-# Paths jobs may never change, on top of the built-in list (.git, .claude, CLAUDE.md,
-# .mcp.json, sidecar.toml and the .sidecar folder are always locked).
+# Paths jobs may never change, on top of the built-in list (.git, .claude, .codex,
+# CLAUDE.md, AGENTS.md, .mcp.json, sidecar.toml and the .sidecar folder are always locked).
 locked_paths = [
     "/secrets/**",  # anchored paths work with Windows read-only rules
     "/package-lock.json",

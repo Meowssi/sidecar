@@ -211,7 +211,8 @@ def checked_edits(files, outputs, edits, redact):
                 or "\0" in after or redact(after) != after or SECRET.search(after)):
             raise Failure("Refused an unsafe or undeclared edit.")
         old = files[name] or ""
-        if (old and (not before or old.count(before) != 1)) or (not old and before):
+        at = old.find(before)  # str.count misses overlapping matches ("aa" in "aaa")
+        if (old and (not before or at < 0 or old.find(before, at + 1) >= 0)) or (not old and before):
             raise Failure("An edit did not uniquely match the original file.")
         new = old.replace(before, after, 1) if old else after
         if new == old or not new.strip() or len(new.encode("utf-8")) > MAX_BYTES:
@@ -229,6 +230,16 @@ def checked_edits(files, outputs, edits, redact):
     if set(changes) != set(outputs):
         raise Failure("The response omitted a required output. No changes applied.")
     return changes
+
+
+def _drive(path):
+    return os.stat(path).st_dev
+
+
+def check_drive(run, tmp):
+    """Before the paid request: apply() moves finished files into place, which needs one filesystem."""
+    if any(_drive((run.cwd / name).parent) != _drive(tmp) for name in run.job.outputs):
+        raise Failure("Direct API edits need their checkout on the same drive as the project's .sidecar folder.")
 
 
 def apply(changes, files, run, locked, tmp, redact, check):
