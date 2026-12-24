@@ -281,7 +281,7 @@ class App:
                 w.set_key_cap(body.get("provider"), body["cap"])
                 return {"ok": True, "message": "Cap removed." if body["cap"] is None else "Cap saved."}
             if name == "fresh":
-                return {"ok": True, "message": w.start_fresh(W._state_number(body.get("unconfirmed"), 0.0))}
+                return {"ok": True, "message": w.start_fresh(body.get("unconfirmed", 0.0), body.get("since"), body.get("finished"))}
             if name == "parallel":
                 n = body.get("parallel")
                 if isinstance(n, str) and n.strip().isdigit():

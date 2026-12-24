@@ -418,6 +418,8 @@ def test_start_fresh_action_and_the_old_total_is_gone(live):
     app.act("key_cap", {"provider": "claude", "cap": 5})
     core.atomic_write(app.w.dirs["done"] / "j.md", "---\ntitle: Old\nresult: pass\n---\n")
     assert len(app.state()["jobs"]) == 1
+    for bad in ("x", None, -1, True, []):
+        assert req(app, "POST", "/api/fresh", {"unconfirmed": bad})[0] == 400
     code, _, body = req(app, "POST", "/api/fresh", {})
     assert code == 200 and "1 finished job moved" in json.loads(body)["message"]
     assert not app.state()["jobs"] and app.state()["cap"] == 5

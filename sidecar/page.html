@@ -5671,11 +5671,11 @@ onSubmit("parForm", () => act("parallel", {
 
 for (const button of document.querySelectorAll(".fresh")) {
   button.addEventListener("click", async () => {
-    const n = S.counts.done + S.counts.failed, held = S.unconfirmed;
+    const n = S.counts.done + S.counts.failed, held = S.unconfirmed, from = S.count_since;
     if (!await confirmBox("Start fresh?", "All counts go to $0. " + n + (n === 1 ? " finished job moves" : " finished jobs move") +
       " out of the list, kept in .sidecar/history. Caps and queued jobs stay." + (held ? " Check OpenAI billing first: " +
       money(held) + " held for missing usage is released and may already be billed." : ""), "Start fresh")) return;
-    act("fresh", { unconfirmed: held });
+    act("fresh", { unconfirmed: held, since: from, finished: n });
   });
 }
 

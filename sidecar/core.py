@@ -1386,7 +1386,6 @@ class Run:
     key: str = field(default="", repr=False)  # the key this job was started with (redacted even after a key change)
     live: StreamState = field(default_factory=StreamState)
     brief: str = ""  # the original brief (a continuation's body is only the new message)
-    old_brief: str | None = None  # the saved brief of the earlier report with this id
     no_room: bool = False  # a direct request that did not fit under the cap; never sent
     history: str = ""  # path of the earlier report a continuation or retry replaced
     outputs_before: dict = field(default_factory=dict)  # job `outputs:` path -> its fingerprint at start
@@ -1663,9 +1662,13 @@ class Sidecar:
             self._cap_check()
         self.log(f"{KEY_NAMES[provider]} spend cap " + ("removed" if amount is None else f"set to ${amount:.2f}"))
 
-    def start_fresh(self, unconfirmed: float = 0.0) -> str:
+    def start_fresh(self, unconfirmed: float = 0.0, since: str | None = None, finished: int | None = None) -> str:
         """Count spend from $0 again and move finished jobs out of the list. Caps, queued jobs, the
-        ledger and every report are kept. `unconfirmed`: the missing usage the user agreed to release."""
+        ledger and every report are kept. `unconfirmed`, `since` and `finished`: the missing usage, count date and number of finished
+        jobs that the user was shown."""
+        if not (_finite_number(unconfirmed) and unconfirmed >= 0 and (since is None or isinstance(since, str))
+                and (finished is None or type(finished) is int)):
+            raise ValueError("bad value for start fresh")
         if self.state["unconfirmed"] > unconfirmed + 1e-6 and not self.running:
             raise ValueError(f"${self.state['unconfirmed']:.2f} is held for missing OpenAI usage. Check billing, then start fresh again.")
         if self.running:
@@ -1676,6 +1679,8 @@ class Sidecar:
             raise ValueError("Another program holds a finished job's files. Close it, then start fresh.")
         if not all(self._own_folder(name) for name in ("done", "failed", "history")):
             raise ValueError("Restore this project's .sidecar folders without links, then start fresh.")
+        if (since is not None and since != self.state["count_since"]) or (finished is not None and len(self._report_files({f.stem for f in self.queued_files()})) > finished):
+            raise ValueError("Jobs or counts changed meanwhile. Check them, then start fresh again.")
         with self._lock:
             before = dict(self.state)
             self.state.update(count_since=datetime.now().isoformat(timespec="microseconds"), spent=0.0,
@@ -2198,28 +2203,26 @@ class Sidecar:
 
     def _requeue(self, run: Run) -> bool:
         """Put a direct job back in the queue: its request did not fit under the cap and nothing was
-        sent. It starts again only with more room or when its file changed."""
+        sent. It starts again only with more room or when its file changed. An earlier report with
+        its id stays in history/."""
         job_id, queued = run.job.id, self.dirs["queue"] / run.path.name
         try:
-            if queued.exists() or not all(self._own_folder(name) for name in ("running", "queue")):
+            if not all(self._own_folder(name) for name in ("running", "queue")):
                 return False
             changed = run.path.stat().st_mtime_ns
-            move_job(run.path, self.dirs["queue"])
+            # Neither way replaces a job file that was just written under the same name.
+            if os.name == "nt":
+                os.rename(run.path, queued)
+            else:
+                os.link(run.path, queued)
+                run.path.unlink()
         except OSError:
             return False  # reported as failed instead
         self._no_room[job_id] = (changed, run.room)
-        try:  # none of these holds a cost
+        try:
             self._sidecar(job_id).unlink(missing_ok=True)
-            if run.history:  # its earlier report belongs in the list again, with its own brief
-                folder = Path(run.history).stem.rsplit("-", 1)[1]
-                if all(self._own_folder(name) for name in ("briefs", "history", folder)):
-                    if run.old_brief is None:
-                        self._brief_path(job_id).unlink(missing_ok=True)
-                    else:
-                        atomic_write(self._brief_path(job_id), run.old_brief)
-                    os.replace(run.history, self.dirs[folder] / f"{job_id}.md")
-        except OSError as e:
-            self.log(f"{job_id}: its earlier report stays in .sidecar/history ({type(e).__name__})")
+        except OSError:
+            pass  # replaced by the next start
         self.log(f"{job_id}: waiting, its request may cost more than is left under the OpenAI cap")
         return True
 
@@ -2284,10 +2287,7 @@ class Sidecar:
         _end_line(log)  # a crash may have cut the last run's line short
         size = log.stat().st_size if log.exists() else 0
         self.write_log(job.id, {"type": "sidecar", "run_start": True, "text": self.redact(text)})
-        old_brief = None
         try:
-            if again and job.provider == "openai" and self._brief_path(job.id).exists():
-                old_brief = self._brief_path(job.id).read_text(encoding="utf-8")
             history = self._archive_reports(job.id)  # a continuation or retry of a finished job
             if not job.resume:
                 atomic_write(self._brief_path(job.id), self.redact(job.body))
@@ -2298,7 +2298,7 @@ class Sidecar:
             os.truncate(log, size)
             side.unlink(missing_ok=True)
             raise
-        run = Run(job=job, path=path, old_brief=old_brief, cwd=self.worktree(job.provider), started=time.time(), run_id=run_id, room=room, key=self.key_for(job.provider), brief=brief, history=history)
+        run = Run(job=job, path=path, cwd=self.worktree(job.provider), started=time.time(), run_id=run_id, room=room, key=self.key_for(job.provider), brief=brief, history=history)
         if job.provider == "openai":
             run.request = responses.Request()
             run.reserved = room  # narrowed by payload() before the network call

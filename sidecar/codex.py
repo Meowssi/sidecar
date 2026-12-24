@@ -73,11 +73,11 @@ def event(ev: dict, model: str, last_text: str, previous: dict) -> dict | None:
         usage = ev.get("usage")
         usage = usage if isinstance(usage, dict) else {}
         inp, cached, out = (usage.get("input_tokens"), usage.get("cached_input_tokens", 0), usage.get("output_tokens"))
-        wrote = usage.get("cache_write_input_tokens")  # None: not reported
-        known = 0 if wrote is None else wrote
-        if (not all(type(v) is int and v >= 0 for v in (inp, cached, out, known))
-                or cached + known > inp or not (inp or out)):
+        if not all(type(v) is int and v >= 0 for v in (inp, cached, out)) or cached > inp or not (inp or out):
             return {"type": "result", "is_error": True, "result": "Codex returned no valid token usage."}
+        wrote = usage.get("cache_write_input_tokens")
+        if type(wrote) is not int or not 0 <= wrote <= inp - cached:
+            wrote = None  # not reported, or not usable
         # exec resume reports cumulative thread totals (CLI 0.177.4).
         # Cache reads and writes are included in input. Reasoning is included in output.
         totals = {"input": inp - cached, "cache": cached, "output": out}

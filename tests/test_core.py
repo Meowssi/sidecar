@@ -1609,7 +1609,11 @@ def test_start_fresh_resets_counts_and_keeps_everything_else(tmp_path, monkeypat
         w.start_fresh(2.0)
     assert w.spent > 0 and len(w.jobs()) == 3 and w.state["unconfirmed"] == 2
     monkeypatch.setattr(w, "save_state", save)
-    assert "3 finished jobs" in w.start_fresh(2.0)
+    for stale in ({"since": "2026-01-01"}, {"finished": 2}, {"finished": "3"}, {"since": 5}):
+        with pytest.raises(ValueError):
+            w.start_fresh(2.0, **stale)
+    assert w.spent > 0 and len(w.jobs()) == 3
+    assert "3 finished jobs" in w.start_fresh(2.0, since, 3)
     for w in (w, make(tmp_path, cap=None)):
         s = w.page_state()
         assert s["spent"] == s["unconfirmed"] == 0 and not s["jobs"] and s["cap"] == 380
@@ -1672,8 +1676,7 @@ def test_openai_cache_writes_are_priced():
     assert cost("gpt-6.2-sol", {**twice, "cache_write_input_tokens": 200_000}, ev["codex_totals"])[1] == got
     assert cost("gpt-6.2-sol", usage)[1][0] == pytest.approx(0.4 * 0.1 + 0.6 * 2.5)  # not reported: the dearer rate
     for bad in ([], "", False, -1, 700_000):
-        ev = core.codex.event({"type": "turn.completed", "usage": {**usage, "cache_write_input_tokens": bad}}, "gpt-6.2-sol", "Done", {})
-        assert ev["is_error"] and "modelUsage" not in ev
+        assert cost("gpt-6.2-sol", {**usage, "cache_write_input_tokens": bad})[1][0] == pytest.approx(0.4 * 0.1 + 0.6 * 2.5)
     high = {"input": 600_000, "cache": 400_000, "output": 0, "write": 500_000}  # the write total then falls
     ev, got = cost("gpt-6.2-sol", {**twice, "cache_write_input_tokens": 100_000}, high)
     assert got[0] == pytest.approx(0.4 * 0.1 + 0.6 * 2.5) and ev["codex_totals"]["write"] is None
