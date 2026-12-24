@@ -117,12 +117,12 @@ def test_setup_never_sends_the_key_back_and_start_needs_cap(live):
     assert req(app, "POST", "/api/start", {})[0] == 400
     assert req(app, "POST", "/api/setup/key", {"key": KEY})[0] == 200
     assert vault.get() == KEY
-    assert req(app, "POST", "/api/cap", {"cap": 25})[0] == 200
+    assert req(app, "POST", "/api/key_cap", {"provider": "claude", "cap": 25})[0] == 200
     assert req(app, "POST", "/api/start", {})[0] == 200
     _, _, body = req(app, "GET", "/api/state")
     s = json.loads(body)
     assert KEY.encode() not in body and s["key_saved"] is True and s["cap"] == 25 and s["started"] is True
-    assert req(app, "POST", "/api/cap", {"cap": "lots"})[0] == 400
+    assert req(app, "POST", "/api/key_cap", {"provider": "claude", "cap": "lots"})[0] == 400
     for f in app.w.root.rglob("*"):
         if f.is_file() and f.name != "sidecar.lock":  # held open by the running server; holds no text
             assert KEY not in f.read_text(encoding="utf-8", errors="replace"), f
@@ -144,7 +144,7 @@ def test_key_cap_controls_are_independent_and_validate(live):
     assert change({"provider": "codex", "cap": None}) == 200
     assert app.state()["providers"]["codex"]["cap"] is None
     assert app.state()["providers"]["claude"]["cap"] == 5
-    assert app.state()["cap"] is None
+    assert app.state()["cap"] == 5
 
 
 def test_state_carries_the_setup_message_and_sidecar_writes_nothing_outside_its_folder(live):
@@ -217,7 +217,7 @@ def test_switch_isolates_projects_and_revokes_old_pages(live):
     second.mkdir()
     (second / "sidecar.toml").write_text('default_provider = "codex"\n')
     app.act("setup/key", {"key": KEY})
-    app.act("cap", {"cap": 8})
+    app.act("key_cap", {"provider": "claude", "cap": 8})
     app.act("start", {})
     app.act("pause", {})
     core.atomic_write(app.w.dirs["queue"] / "one.md", "---\ntitle: One\n---\nTest")
@@ -228,8 +228,8 @@ def test_switch_isolates_projects_and_revokes_old_pages(live):
     assert not state["started"] and not state["queued"] and state["cap"] is None
     assert state["default_provider"] == "codex"
     assert req(app, "GET", "/api/state", token=old)[0] == 403
-    assert req(app, "POST", "/api/cap", {"cap": 50}, token=old)[0] == 403
-    app.act("cap", {"cap": 3})
+    assert req(app, "POST", "/api/key_cap", {"provider": "claude", "cap": 50}, token=old)[0] == 403
+    app.act("key_cap", {"provider": "claude", "cap": 3})
     assert req(app, "POST", "/api/start", {}, token=old)[0] == 403
     assert not app.state()["started"]
     app.act("project", {"path": str(first)})
@@ -285,7 +285,7 @@ def test_queue_replaced_after_selection_blocks_start_and_setup(live):
     foreign = other / "job.md"
     foreign.write_text("---\ntitle: Other project\n---\nDo it.")
     app.act("setup/key", {"key": KEY})
-    app.act("cap", {"cap": 5})
+    app.act("key_cap", {"provider": "claude", "cap": 5})
     with app.lock:
         queue = app.w.dirs["queue"]
         queue.rmdir()
@@ -304,7 +304,7 @@ def test_switch_does_not_interrupt_in_flight_job(live):
     other.mkdir()
     with app.lock:
         app.act("setup/key", {"key": KEY})
-        app.act("cap", {"cap": 10})
+        app.act("key_cap", {"provider": "claude", "cap": 10})
         core.atomic_write(app.w.dirs["queue"] / "job.md", "---\ntitle: Busy\n---\nFAKE steps=2 sleep=8")
         app.act("start", {})
         app.w.tick()
@@ -351,7 +351,7 @@ def test_provider_key_isolation_and_settings(live):
     openai = "sk-fake-openai-99999"
     assert req(app, "POST", "/api/setup/key", {"provider": "codex", "key": openai})[0] == 200
     assert vault.get() is None and vault.for_provider("codex").get() == openai
-    assert req(app, "POST", "/api/cap", {"cap": 5})[0] == 200
+    assert req(app, "POST", "/api/key_cap", {"provider": "codex", "cap": 5})[0] == 200
     assert req(app, "POST", "/api/start", {})[0] == 200
     assert app.state()["default_provider"] == "codex"
     assert req(app, "POST", "/api/setup/key", {"key": KEY})[0] == 200
@@ -406,24 +406,28 @@ def test_unexpected_errors_and_odd_tokens_get_an_answer(live, monkeypatch):
 def test_start_launches_waiting_jobs_at_once(live):
     app, _, _ = live
     app.act("setup/key", {"key": KEY})
-    app.act("cap", {"cap": 5})
+    app.act("key_cap", {"provider": "claude", "cap": 5})
     core.atomic_write(app.w.dirs["queue"] / "j.md", "---\ntitle: Now\n---\nFAKE sleep=5")
     with app.lock:
         app.act("start", {})
         assert "j" in app.w.running
 
 
-def test_cap_action_needs_real_booleans_and_numbers(live):
+def test_start_fresh_action_and_the_old_total_is_gone(live):
     app, _, _ = live
-    for body in ({"cap": 5, "restart": "false"}, {"cap": True}, {"cap": None}):
-        assert req(app, "POST", "/api/cap", body)[0] == 400
-    assert app.state()["cap"] is None
+    app.act("key_cap", {"provider": "claude", "cap": 5})
+    core.atomic_write(app.w.dirs["done"] / "j.md", "---\ntitle: Old\nresult: pass\n---\n")
+    assert len(app.state()["jobs"]) == 1
+    code, _, body = req(app, "POST", "/api/fresh", {})
+    assert code == 200 and "1 finished job moved" in json.loads(body)["message"]
+    assert not app.state()["jobs"] and app.state()["cap"] == 5
+    assert req(app, "POST", "/api/cap", {"cap": 5})[0] == 404
 
 
 def test_nothing_starts_once_quit_was_clicked(live):
     app, _, _ = live
     app.act("setup/key", {"key": KEY})
-    app.act("cap", {"cap": 5})
+    app.act("key_cap", {"provider": "claude", "cap": 5})
     core.atomic_write(app.w.dirs["queue"] / "j.md", "---\ntitle: Late\n---\nx")
     with app.lock:
         app.act("quit", {})

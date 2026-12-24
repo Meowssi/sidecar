@@ -5,7 +5,11 @@ from __future__ import annotations
 import json
 import os
 
-MODELS = ("gpt-5.4-mini", "gpt-5.3-codex")
+MODELS = ("gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.4-mini", "gpt-5.3-codex")
+DEFAULT_MODEL = "gpt-6.2-sol"
+# Above 272,000 input tokens OpenAI doubles the rates for the whole request. Usage arrives per turn,
+# not per request, so such a request could not be seen in the count. Compact well before that.
+COMPACT_AT = 230_000
 EFFORTS = ("low", "medium", "high", "xhigh")
 CREDIT_RESTRICTION = "codex_byok_restricted_by_api_credit_promo"
 CREDIT_GUIDANCE = (
@@ -48,6 +52,7 @@ def config(locked_paths: tuple[str, ...], external_state: str = "") -> str:
     return """approval_policy = "never"
 default_permissions = "sidecar"
 web_search = "disabled"
+""" + f"model_auto_compact_token_limit = {COMPACT_AT}" + """
 
 [shell_environment_policy]
 exclude = ["*KEY*", "*TOKEN*", "*SECRET*"]
@@ -68,17 +73,24 @@ def event(ev: dict, model: str, last_text: str, previous: dict) -> dict | None:
         usage = ev.get("usage")
         usage = usage if isinstance(usage, dict) else {}
         inp, cached, out = (usage.get("input_tokens"), usage.get("cached_input_tokens", 0), usage.get("output_tokens"))
-        if not all(type(v) is int and v >= 0 for v in (inp, cached, out)) or cached > inp or not (inp or out):
+        # Newer models bill cache writes above plain input. If the count is missing, assume that all
+        # uncached input was written, so the cost is never under the bill.
+        wrote = usage.get("cache_write_input_tokens")
+        if wrote is None:
+            wrote = 0 if model.startswith("gpt-5.") or type(inp) is not int or type(cached) is not int else max(0, inp - cached)
+        if not all(type(v) is int and v >= 0 for v in (inp, cached, out, wrote)) or cached + wrote > inp or not (inp or out):
             return {"type": "result", "is_error": True, "result": "Codex returned no valid token usage."}
         # exec resume reports cumulative thread totals (CLI 0.177.4).
-        # Cached input is included in input. Reasoning is included in output.
-        totals = {"input": inp - cached, "cache": cached, "output": out}
+        # Cache reads and writes are included in input. Reasoning is included in output.
+        totals = {"input": inp - cached, "cache": cached, "output": out, "write": wrote}
         delta = {k: n - previous.get(k, 0) for k, n in totals.items()}
         if min(delta.values()) < 0:
             return {"type": "result", "is_error": True, "result": "Codex session usage decreased unexpectedly."}
+        write = min(delta["write"], delta["input"])
         return {"type": "result", "is_error": not last_text, "result": last_text or "Codex returned no report.",
                 "codex_totals": totals,
-                "modelUsage": {model: {"inputTokens": delta["input"], "cacheReadInputTokens": delta["cache"],
+                "modelUsage": {model: {"inputTokens": delta["input"] - write, "cacheReadInputTokens": delta["cache"],
+                                       "cacheCreationEphemeral5mInputTokens": write,
                                        "outputTokens": delta["output"]}}}
     if kind == "error" and str(ev.get("message", "")).startswith("Reconnecting"):
         return None

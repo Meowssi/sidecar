@@ -34,7 +34,7 @@ MAX_BODY = 64 * 1024
 TOKEN_HEADER = "X-Sidecar-Token"
 
 # Explicit allowlist for dashboard actions. Browsing only returns a path for confirmation.
-ACTIONS = ("project", "browse", "setup/key", "forget", "provider", "cap", "key_cap", "parallel",
+ACTIONS = ("project", "browse", "setup/key", "forget", "provider", "key_cap", "fresh", "parallel",
            "start", "pause", "quit", "stop_job", "continue", "retry")
 
 
@@ -277,19 +277,11 @@ class App:
                 return {"ok": True}
             if name == "key_cap":
                 if "cap" not in body:
-                    raise ValueError("specify a key cap or null to remove it")
+                    raise ValueError("specify a cap or null to remove it")
                 w.set_key_cap(body.get("provider"), body["cap"])
-                return {"ok": True, "message": "Key cap removed." if body["cap"] is None else "Key cap saved."}
-            if name == "cap":
-                cap, restart = body.get("cap"), body.get("restart", False)
-                if not isinstance(restart, bool):
-                    raise ValueError("restart must be true or false")
-                try:
-                    cap = float("" if isinstance(cap, bool) else cap)
-                except (TypeError, ValueError):
-                    raise ValueError("type the cap as a number of dollars") from None
-                w.set_cap(cap, restart=restart)
-                return {"ok": True}
+                return {"ok": True, "message": "Cap removed." if body["cap"] is None else "Cap saved."}
+            if name == "fresh":
+                return {"ok": True, "message": w.start_fresh()}
             if name == "parallel":
                 n = body.get("parallel")
                 if isinstance(n, str) and n.strip().isdigit():
@@ -301,7 +293,7 @@ class App:
             if name == "start":  # also resumes after Pause
                 if error := w.queue_error():
                     raise ValueError(error)
-                if w.state["cap"] is None or not w.has_key():
+                if w.total_cap is None or not w.has_key():
                     raise ValueError(w.blocked_reason())
                 w.started = True
                 w.paused = False

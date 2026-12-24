@@ -20,7 +20,7 @@ For tasks needing a test suite, run it separately or use a CLI runner.
 
 Retry takes fresh snapshots of the same paths. A cancelled request can still
 incur costs. Missing usage prevents edits. A sent request with unknown
-usage retains its reservation across restarts until you reset all counts.
+usage retains its reservation across restarts until you start fresh.
 Sidecar serializes declared reads and writes that overlap a direct job's
 outputs and waits for other declared writers to its inputs. CLI jobs may
 edit undeclared files, so keep their work separate. Estimates use
@@ -31,7 +31,7 @@ and are shared with Codex. No subscription login or automatic fallback.
 
 1. Save an Anthropic key, an OpenAI key, or both. Pick a default runner
    for this project in Settings. New projects start with Claude unless
-   configured otherwise. Start still requires a dollar cap.
+   configured otherwise. Each key you use needs a dollar cap.
 2. Queue work using the existing Markdown format. For example, save these
    as two separate jobs with different IDs.
 
@@ -76,10 +76,10 @@ and are shared with Codex. No subscription login or automatic fallback.
   billing. There is no fallback to a subscription.
 - Jobs for a missing or refused key stay queued with a visible reason while
   other runners carry on. Sidecar never moves a job to another account.
-- Jobs at once, lanes, timeouts, output checks and the project spend cap apply
-  to every runner. A key at its own cap stops only the jobs using that key.
-  Codex reports usage at turn completion, so a turn can exceed either cap and
-  an interrupted turn can lack usage.
+- Jobs at once, lanes, timeouts and output checks apply to every runner. A key at
+  its cap stops only the jobs using that key. Codex reports usage at turn
+  completion, so a turn can exceed the cap and an interrupted turn can lack
+  usage. Codex compacts before 272,000 input tokens, where rates double.
 - Codex jobs run with a permission profile and a private configuration that
   makes Sidecar's state read-only. Windows restricted tokens still permit
   reads. Claude tool patterns and Codex sandbox rules work differently. See

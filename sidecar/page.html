@@ -1684,7 +1684,7 @@ main {
 #limits { gap: var(--s2); }
 #limits .heading { margin-top: var(--s2); }
 #limits .muted { font-size: var(--small); }
-#limits .chk { margin-top: var(--s2); }
+#limits .go { margin-top: var(--s2); }
 
 .hint {
   margin-left: auto;
@@ -2072,16 +2072,6 @@ dialog.sheet:not([open]) { display: none; }
   align-items: center;
   flex-wrap: wrap;
   gap: var(--s4);
-}
-
-.chk {
-  width: fit-content;
-  gap: var(--s2);
-  color: var(--secondary);
-  font-size: var(--small);
-  font-weight: 400;
-  letter-spacing: 0;
-  cursor: pointer;
 }
 
 .set dl { row-gap: var(--s4); }
@@ -4374,7 +4364,7 @@ dialog .actions {
     <svg class="bar" aria-hidden="true">
       <rect id="barfill" x="0" y="0" width="0%" height="100%"/>
     </svg>
-    <button id="budgetSummary" aria-haspopup="dialog">Spend limits</button>
+    <button id="budgetSummary" aria-haspopup="dialog">Spend caps</button>
   </div>
 
   <div class="project-choice">
@@ -4419,8 +4409,8 @@ dialog .actions {
       <button id="setupRunner" aria-haspopup="dialog">Choose runner</button>
     </div>
     <div class="go">
-      <div class="step-title"><span class="step">2</span>Project budget</div>
-      <button id="setupBudget" aria-haspopup="dialog">Set spend limits</button>
+      <div class="step-title"><span class="step">2</span>Spend caps</div>
+      <button id="setupBudget" aria-haspopup="dialog">Set spend caps</button>
     </div>
 
     <div class="go">
@@ -4481,6 +4471,7 @@ dialog .actions {
           <div class="heading">
             <h3>All jobs</h3>
             <span class="state" id="aState"></span>
+            <button class="small-btn fresh">Start fresh</button>
           </div>
           <p class="path" id="aMeta"></p>
         </div>
@@ -4525,22 +4516,15 @@ dialog .actions {
     </div>
 
     <div class="set" id="limits">
-      <h4>Spend limits</h4>
-      <p class="muted">Every job counts toward the project total. Optional key limits sit within that total.</p>
-      <div class="heading"><label for="capIn2">Project total ($)</label></div>
-      <form id="capForm2" class="pair">
-        <input id="capIn2" type="number" min="1" max="1000000" step="0.01" required placeholder="Required to start">
-        <button id="btnCap2">Save total</button>
-      </form>
-      <p class="muted" id="projectSpend"></p>
-      <p class="muted" id="unconfirmed" hidden></p>
+      <h4>Spend caps</h4>
+      <p class="muted">Each key has its own cap. The total is both added up.</p>
       <div class="heading">
         <label for="claudeCap">Anthropic cap ($)</label>
         <button id="claudeRemoveCap" class="small-btn" hidden>Remove cap</button>
       </div>
       <form id="claudeCapForm" class="pair">
-        <input id="claudeCap" type="number" min="0.01" max="1000000" step="0.01" required placeholder="Project cap only">
-        <button>Set cap</button>
+        <input id="claudeCap" type="number" min="0.01" max="1000000" step="0.01" required placeholder="Required to use this key">
+        <button>Save cap</button>
       </form>
       <p class="muted" id="claudeSpend"></p>
       <div class="heading">
@@ -4548,12 +4532,17 @@ dialog .actions {
         <button id="codexRemoveCap" class="small-btn" hidden>Remove cap</button>
       </div>
       <form id="codexCapForm" class="pair">
-        <input id="codexCap" type="number" min="0.01" max="1000000" step="0.01" required placeholder="Project cap only">
-        <button>Set cap</button>
+        <input id="codexCap" type="number" min="0.01" max="1000000" step="0.01" required placeholder="Required to use this key">
+        <button>Save cap</button>
       </form>
       <p class="muted" id="codexSpend"></p>
-      <p class="muted">OpenAI API and Codex CLI share one key and limit. In-flight turns can exceed limits. Interrupted requests may lack usage.</p>
-      <label class="chk"><input type="checkbox" id="capRestart">Reset all counts on next Save total</label>
+      <p class="muted">OpenAI API and Codex CLI share the OpenAI key and cap. In-flight turns can exceed it. Interrupted requests may lack usage.</p>
+      <p class="muted" id="unconfirmed" hidden></p>
+      <p id="projectSpend"></p>
+      <div class="go">
+        <button class="fresh">Start fresh</button>
+        <span class="muted">Counts go to $0 and finished jobs leave the list. Caps stay.</span>
+      </div>
     </div>
 
     <div class="set">
@@ -4643,7 +4632,7 @@ dialog .actions {
 
 <dialog id="dlgProject" aria-labelledby="projectTitle">
   <h2 id="projectTitle">Choose a project</h2>
-  <p id="projectHint">Choose the folder your coding session is working in. Each project keeps its own queue and spend limits.</p>
+  <p id="projectHint">Choose the folder your coding session is working in. Each project keeps its own queue and spend caps.</p>
   <p id="currentProject" hidden>Current project<strong id="currentFolder" dir="ltr"></strong></p>
   <form id="projectForm">
     <label for="projectPath">Project folder</label>
@@ -4929,10 +4918,8 @@ function renderKeys(s) {
       info.saved ? "Saved in your system keyring" : "No key saved";
     fillCap(provider + "Cap", info.cap);
     $(provider + "RemoveCap").hidden = info.cap == null;
-    const available = s.cap == null ? 0 : Math.max(0, Math.min(s.headroom - s.reserved,
-      info.cap == null ? Infinity : info.remaining - info.reserved));
-    const left = info.limited ? "Key cap reached" : s.cap == null ? "Set project total" :
-      balance(available) + " available" + (info.cap == null ? " from project" : "");
+    const left = info.cap == null ? "No cap, so jobs on this key wait" : info.limited ? "Cap reached" :
+      balance(Math.max(0, info.remaining - info.reserved)) + " left";
     $(provider + "Spend").textContent = money(info.used) + " spent \u00b7 " + left +
       (info.reserved ? " \u00b7 " + money(info.reserved) + " reserved" : "");
   }
@@ -4942,7 +4929,6 @@ function renderKeys(s) {
 function syncInputs() {
   if (document.activeElement !== $("defaultProvider")) $("defaultProvider").value = S.default_provider;
   if (document.activeElement !== $("parIn")) $("parIn").value = String(S.parallel);
-  fillCap("capIn2", S.cap);
   for (const [provider] of keyForms) fillCap(provider + "Cap", S.providers[provider].cap);
 }
 
@@ -4955,7 +4941,7 @@ function fillCap(id, cap) {
   inp.value = cap == null ? "" : String(cap);
 }
 
-for (const id of ["capIn2", "claudeCap", "codexCap"]) {
+for (const id of ["claudeCap", "codexCap"]) {
   $(id).addEventListener("input", () => { $(id).dataset.dirty = "1"; });
 }
 
@@ -4972,14 +4958,15 @@ function render() {
   const live = (s.spent || 0) + (s.live || 0);
   $("spent").textContent = money(live);
   const left = Math.max(0, s.headroom - s.reserved);
-  $("capword").textContent = s.cap == null ? "project spend" : "of " + money(s.cap) + " project total";
-  $("budgetSummary").textContent = s.cap == null ? "Set spend limits" : balance(left) + " left \u00b7 Limits";
-  $("setupBudget").textContent = s.cap == null ? "Set spend limits" : "Manage limits";
-  $("projectSpend").textContent = s.cap == null ? "Set a total before starting." :
-    money(live) + " spent \u00b7 " + balance(left) + " left" + (s.reserved ? " \u00b7 " + money(s.reserved) + " reserved" : "");
+  const since = s.count_since ? " since " + new Date(s.count_since).toLocaleDateString([], { month: "short", day: "numeric" }) : "";
+  $("capword").textContent = s.cap == null ? "project spend" : "of " + money(s.cap) + since;
+  $("budgetSummary").textContent = s.cap == null ? "Set spend caps" : balance(left) + " left \u00b7 Caps";
+  $("setupBudget").textContent = s.cap == null ? "Set spend caps" : "Manage caps";
+  $("projectSpend").textContent = s.cap == null ? "Set at least one cap before starting." :
+    "Total: " + money(live) + " of " + money(s.cap) + since + " \u00b7 " + balance(left) + " left";
 
   $("unconfirmed").hidden = !s.unconfirmed;
-  $("unconfirmed").textContent = money(s.unconfirmed) + " of the reserve covers missing OpenAI usage. Check billing before resetting all counts.";
+  $("unconfirmed").textContent = money(s.unconfirmed) + " of the reserve covers missing OpenAI usage. Check billing before you start fresh.";
 
   const pct = s.cap ? Math.max(0, Math.min(100, 100 * live / s.cap)) : 0;
   const fill = $("barfill");
@@ -5031,7 +5018,7 @@ function render() {
       id: q.id,
       title: q.title,
       provider: q.provider,
-      state: q.blocked ? "Needs key" : q.key_limited ? "Key cap" : q.budget_wait ? "Waiting" : q.worktree_block ? "Needs worktree" : "Queued",
+      state: q.blocked ? "Needs key" : q.key_limited ? "Cap reached" : q.budget_wait ? "Waiting" : q.worktree_block ? "Needs worktree" : "Queued",
       cost: ""
     });
   }
@@ -5218,8 +5205,7 @@ async function loadDetail() {
       ["Model", q.model],
       ["Lane", q.lane]
     ]);
-    const limit = q.key_limited ? "Less than $0.01 remains on this key. Raise or remove its cap in Settings." : "";
-    const reason = q.blocked || limit || q.budget_wait || q.worktree_block;
+    const reason = q.blocked || q.budget_wait || q.worktree_block;
     if (reason) b.appendChild(el("p", reason, "muted"));
     return;
   }
@@ -5371,7 +5357,7 @@ function renderAll() {
   facts("aFacts", [
     ["Total cost", money(t.cost) + (t.worst ? " (worst case)" : "")],
     ["Tokens", wait || shortNum(t.in) + " in \u00b7 " + shortNum(t.out) + " out"],
-    ["Jobs, all time", jobWords.join(" \u00b7 ") || "0"],
+    ["Jobs", jobWords.join(" \u00b7 ") || "0"],
     ["Job time", wait || longTime(t.seconds)],
     ["Average per run", wait || (t.runs ? money(t.cost / t.runs) : "-")],
     ["Cache reads", wait || (t.in ? Math.round(100 * t.parts.cache_read / t.in) + "% of tokens in" : "-")]
@@ -5492,7 +5478,7 @@ function chooseProject(relaunch) {
   $("projectTitle").textContent = !active ? "Choose a project" :
     relaunch ? "Sidecar is already open on port " + location.port : "Change project";
   if (active) $("projectHint").textContent = "Keep this project or select another folder. " +
-    "Queues and spend limits stay with each project. Click Start after switching.";
+    "Queues and spend caps stay with each project. Click Start after switching.";
   $("currentProject").hidden = !active;
   $("currentFolder").textContent = active || "";
   $("launchChoice").hidden = !S.suggested;
@@ -5630,7 +5616,7 @@ $("btnStopJob").addEventListener("click", async () => {
 for (const id of ["setupRunner", "setupBudget", "budgetSummary"]) {
   $(id).addEventListener("click", () => {
     openSettings();
-    const target = $(id === "setupRunner" ? "defaultProvider" : "capIn2");
+    const target = $(id === "setupRunner" ? "defaultProvider" : S.default_provider === "claude" ? "claudeCap" : "codexCap");
     target.scrollIntoView({ block: "center" });
     target.focus();
   });
@@ -5658,7 +5644,11 @@ for (const [provider, form, input, , forget] of keyForms) {
     }
   }
   onSubmit(provider + "CapForm", () => setKeyCap(cap.valueAsNumber));
-  $(provider + "RemoveCap").addEventListener("click", () => setKeyCap(null));
+  $(provider + "RemoveCap").addEventListener("click", async () => {
+    if (await confirmBox("Remove the " + (provider === "codex" ? "OpenAI" : "Anthropic") + " cap?", "Running jobs on this key stop. New ones wait until you set a cap.", "Remove cap")) {
+      setKeyCap(null);
+    }
+  });
   $(forget).addEventListener("click", async () => {
     if (await confirmBox("Forget the " + (provider === "codex" ? "OpenAI" : "Anthropic") + " key?", "All runners using this key will wait for a replacement.", "Forget key")) {
       act("forget", { provider });
@@ -5670,12 +5660,22 @@ onSubmit("parForm", () => act("parallel", {
   parallel: Number($("parIn").value)
 }));
 
-onSubmit("capForm2", async () => {
-  if (!await act("cap", { cap: $("capIn2").value, restart: $("capRestart").checked })) return;
-  $("capRestart").checked = false;
-  delete $("capIn2").dataset.dirty;
-  $("capIn2").blur();
-});
+for (const button of document.querySelectorAll(".fresh")) {
+  button.addEventListener("click", async () => {
+    const n = S.counts.done + S.counts.failed;
+    if (!await confirmBox("Start fresh?", "All counts go to $0. " + n + (n === 1 ? " finished job moves" : " finished jobs move") +
+      " out of the list, kept in .sidecar/history. Caps and queued jobs stay.", "Start fresh")) return;
+    const list = S.jobs.map((j) => j.id);
+    if (!await act("fresh")) return;
+    if (allView || list.includes(selected)) {
+      allView = false;
+      selected = null;
+      detailKey = "";
+      $("all").hidden = $("detail").hidden = true;
+      $("detailEmpty").hidden = false;
+    }
+  });
+}
 
 $("btnSetup").addEventListener("click", () => copySetup("setupNote"));
 $("btnSetup2").addEventListener("click", () => copySetup("setupNote2"));

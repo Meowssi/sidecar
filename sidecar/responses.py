@@ -16,7 +16,8 @@ import tempfile
 import threading
 import tomllib
 
-MODELS = ("gpt-5.4-mini", "gpt-5.4")
+MODELS = ("gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.4-mini", "gpt-5.4")
+DEFAULT_MODEL = "gpt-6.2-sol"
 EFFORTS = ("low", "medium", "high", "xhigh")
 MAX_BYTES = 160_000
 MAX_OUTPUT = 16_384
@@ -133,11 +134,12 @@ def payload(job, files, rules, rates, room, redact):
     bound = len(encoded.encode("utf-8")) + 2048
     if bound > 200_000:
         raise Failure("Reduce the direct API job's file scope or brief size.")
-    limit = min(MAX_OUTPUT, math.floor((room * 1_000_000 - rates[0] * bound) / rates[1]))
+    input_rate = max(rates[0], rates[3])  # input that is written to the cache costs more
+    limit = min(MAX_OUTPUT, math.floor((room * 1_000_000 - input_rate * bound) / rates[1]))
     if limit < 256:
         raise Failure("Insufficient spend room for these inputs. Reduce the scope or review the caps.")
     body["max_output_tokens"] = limit
-    return body, math.ceil(rates[0] * bound + rates[1] * limit) / 1_000_000
+    return body, math.ceil(input_rate * bound + rates[1] * limit) / 1_000_000
 
 
 class Request:
@@ -185,10 +187,12 @@ def usage(data, model):
         raise Failure("OpenAI returned invalid usage.")
     details = u.get("input_tokens_details") or {}
     cached = details.get("cached_tokens", 0) if isinstance(details, dict) else None
+    wrote = details.get("cache_write_tokens") or 0 if isinstance(details, dict) else None
     inp, out = u.get("input_tokens"), u.get("output_tokens")
-    if not all(type(n) is int and 0 <= n < 10_000_000 for n in (inp, cached, out)) or not inp or cached > inp:
+    if not all(type(n) is int and 0 <= n < 10_000_000 for n in (inp, cached, wrote, out)) or not inp or cached + wrote > inp:
         raise Failure("OpenAI returned no valid usage. Check billing before retrying.")
-    return {model: {"inputTokens": inp - cached, "cacheReadInputTokens": cached, "outputTokens": out}}
+    return {model: {"inputTokens": inp - cached - wrote, "cacheReadInputTokens": cached,
+                    "cacheCreationEphemeral5mInputTokens": wrote, "outputTokens": out}}
 
 
 def unpack(data):
