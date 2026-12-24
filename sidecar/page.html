@@ -4943,6 +4943,7 @@ function syncInputs() {
   if (document.activeElement !== $("defaultProvider")) $("defaultProvider").value = S.default_provider;
   if (document.activeElement !== $("parIn")) $("parIn").value = String(S.parallel);
   fillCap("capIn2", S.cap);
+  for (const [provider] of keyForms) fillCap(provider + "Cap", S.providers[provider].cap);
 }
 
 const KEY_DOTS = "\u2022".repeat(12);

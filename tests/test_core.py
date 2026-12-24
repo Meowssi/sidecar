@@ -1126,9 +1126,9 @@ def test_output_check_compares_contents(tmp_path):
     p.write_text("same")
     before = core._fingerprint(p)
     os.utime(p, (1, 1))
-    assert core._fingerprint(p) == before
+    assert core._same_print(before, core._fingerprint(p))
     p.write_text("new")
-    assert core._fingerprint(p) != before
+    assert not core._same_print(before, core._fingerprint(p))
 
 
 def test_output_that_cannot_be_read_is_not_a_change(tmp_path, monkeypatch):
@@ -1255,9 +1255,13 @@ def test_spend_counts_when_no_report_can_be_written(tmp_path, monkeypatch, resta
     monkeypatch.setattr(core, "atomic_write", full)
     run_until_idle(w)
     assert w.spent == pytest.approx(sonnet_steps(3)) and len(core.read_ledger(w.ledger)) == 1
-    monkeypatch.setattr(core, "atomic_write", write)
-    if restart:
+    drop(w, "j ", job_text()) if os.name != "nt" else drop(w, "j!", job_text())
+    w.tick()
+    assert "j" not in [r["id"] for r in w.jobs()] and w._unwritten["j"][0].parent.name == "done"
+    if restart:  # still unwritable: the spend is known, so other jobs may start
         w = make(tmp_path, cap=None)
+        assert not w._unrecovered
+    monkeypatch.setattr(core, "atomic_write", write)
     w.tick()
     w.tick()
     assert w.job_info("j")["meta"]["result"] == ("interrupted" if restart else "pass")
@@ -1387,7 +1391,7 @@ def test_linked_outputs_are_never_opened(tmp_path, monkeypatch):
     p = tmp_path / "a.md"
     p.write_text("x")
     monkeypatch.setattr(Path, "open", lambda *a, **k: pytest.fail("opened"))
-    assert core._fingerprint(p, contents=False).startswith("file ")
+    assert core._fingerprint(p, contents=False)[0] == ""
 
 
 def test_a_cut_off_record_does_not_swallow_the_next_one(tmp_path):
@@ -1512,5 +1516,16 @@ def test_caps_hold_while_record_files_fail(tmp_path, monkeypatch):
 def test_a_hard_linked_output_is_not_read(tmp_path):
     p = tmp_path / "a.md"
     p.write_text("x")
+    before = core._fingerprint(p)
     os.link(p, tmp_path / "b.md")
-    assert core._fingerprint(p).startswith("file ")
+    assert before[0] and not core._fingerprint(p)[0]
+    assert core._same_print(before, core._fingerprint(p))  # a new link alone is not an edit
+
+
+def test_a_report_with_a_cost_releases_the_recovered_hold(tmp_path):
+    w = make(tmp_path)
+    for cost, held in (("0.2500", 0), ("0.0000", 3)):
+        core.atomic_write(w.dirs["failed"] / "j.md", f"---\nid: j\nresult: fail\ncost_usd: {cost}\n---\n")
+        crashed(w, "j")
+        w._sidecar("j").write_text(json.dumps({"run_id": cost, "provider": "openai", "reserved": 3}))
+        assert make(tmp_path, cap=None).state["unconfirmed"] == held

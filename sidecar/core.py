@@ -1393,23 +1393,31 @@ class Run:
 UNREADABLE = "unreadable"
 
 
-def _fingerprint(p: Path, contents: bool = True) -> str | None:
-    """What a declared output holds (None: missing). A changed date alone is not a changed file,
-    unless its contents are not Sidecar's to read (`contents` False)."""
+def _fingerprint(p: Path, contents: bool = True) -> str | tuple | None:
+    """What a declared output holds (None: missing). A file is (digest, date, size). Its digest is
+    empty when its contents are not Sidecar's to read (`contents` False, or a hard link)."""
     try:
         info = p.stat()
         if stat.S_ISDIR(info.st_mode):
             return f"folder {info.st_mtime_ns}"
         if not stat.S_ISREG(info.st_mode):  # opening a pipe or a device could block the scheduler
             return UNREADABLE
-        if not contents or info.st_nlink > 1:  # a hard link may be another name for a private file
-            return f"file {info.st_mtime_ns} {info.st_size}"
-        with p.open("rb") as f:
-            return hashlib.file_digest(f, "sha256").hexdigest()
+        digest = ""
+        if contents and info.st_nlink == 1:  # a hard link may be another name for a private file
+            with p.open("rb") as f:
+                digest = hashlib.file_digest(f, "sha256").hexdigest()
+        return digest, info.st_mtime_ns, info.st_size
     except FileNotFoundError:
         return None
     except OSError:
         return UNREADABLE
+
+
+def _same_print(a, b) -> bool:
+    """A changed date alone is not a changed file, unless the date and size are all there is."""
+    if isinstance(a, tuple) and isinstance(b, tuple):
+        return a[0] == b[0] if a[0] and b[0] else a[1:] == b[1:]
+    return a == b
 
 
 # Plain words for each result, for the page and the reports.
@@ -1780,18 +1788,21 @@ class Sidecar:
             try:  # the report has the full measure even if the log could not be written
                 reported = _state_number(float(finished["meta"].get("cost_usd", "0").split()[0]), 0.0)
                 cost = reported if reported > cost + 0.0001 else cost  # it is rounded to 4 decimals
+                if reported:
+                    hold = 0.0  # so its usage did arrive
             except (ValueError, IndexError):
                 pass
             try:
                 duration = _state_number(float(finished["meta"].get("duration_s", 0)), 0.0)
             except ValueError:
                 pass
-        else:
-            atomic_write(self.dirs["failed"] / f.name, self.redact(report))
-        if charged:  # only its report was missing
+        elif charged:  # only its report was missing
+            self._write_report(f.stem, "failed", self.redact(report))
             self._ended[f.stem] = (run_id, f, side)
             self._clear_ended()
             return
+        else:
+            atomic_write(self.dirs["failed"] / f.name, self.redact(report))
         self.state["unconfirmed"] += hold
         self._charge(run_id, f.stem, title, provider, model, result, duration, st, cost, priced, how)
         self.log(f"{f.stem}: left in running/ by an earlier run, {'already finished' if finished else 'moved to failed/'}, charged ${cost:.2f} ({how})")
@@ -2157,7 +2168,7 @@ class Sidecar:
 
         def taken() -> bool:
             queued = self.dirs["queue"] / f"{job_id}.md"
-            if job_id in self.running or (queued != f and queued.exists()):
+            if job_id in self.running or job_id in self._ended or (queued != f and queued.exists()):
                 return True
             old = self.job_info(job_id)
             # Only the same file's own rejection may be replaced: "a b.md" and "a.b.md" share an id.
@@ -2577,7 +2588,7 @@ class Sidecar:
             else:
                 after = {p: run.outputs_after.get(p, UNREADABLE) for p in run.outputs_before}
                 unknown = [p for p, before in run.outputs_before.items() if UNREADABLE in (before, after[p])]
-                unchanged = [p for p, before in run.outputs_before.items() if after[p] == before]
+                unchanged = [p for p, before in run.outputs_before.items() if _same_print(before, after[p])]
                 if unknown:
                     not_done = "these files it was to change could not be read to check them: " + ", ".join(unknown)
                 elif unchanged:
